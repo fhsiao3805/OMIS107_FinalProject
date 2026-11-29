@@ -1,0 +1,235 @@
+"""A small helper for sending messages to Anthropic's AI service."""
+
+import json
+import os
+from contextlib import nullcontext
+from datetime import datetime, timezone
+from zoneinfo import ZoneInfo
+
+from anthropic import (
+    APIConnectionError,
+    APITimeoutError,
+    Anthropic,
+    AnthropicError,
+    AuthenticationError,
+)
+from dotenv import load_dotenv
+
+import db as database
+
+load_dotenv()
+
+# Change this value to use a different Anthropic model.
+MODEL_NAME = "claude-haiku-5-5"
+REQUEST_TIMEOUT_SECONDS = 30
+CAMPUS_TIME = ZoneInfo("America/Los_Angeles")
+
+
+def ask_ai(system_prompt, user_message):
+    """Send a prompt and message to the AI, returning its reply or a friendly error."""
+    # Keep the secret key in the environment rather than in the source code.
+    api_key = os.environ.get("ANTHROPIC_API_KEY")
+    if not api_key:
+        return "The AI service is not configured. Please set the ANTHROPIC_API_KEY environment variable."
+
+    try:
+        # The timeout prevents a slow network request from holding up the site indefinitely.
+        client = Anthropic(api_key=api_key, timeout=REQUEST_TIMEOUT_SECONDS)
+        response = client.messages.create(
+            model=MODEL_NAME,
+            max_tokens=1024,
+            system=system_prompt,
+            messages=[{"role": "user", "content": user_message}],
+        )
+
+        # The reply can contain different kinds of content blocks; return the text parts.
+        return "\n".join(
+            block.text for block in response.content if block.type == "text"
+        ).strip()
+    except AuthenticationError:
+        return "The AI service rejected the API key. Please check ANTHROPIC_API_KEY."
+    except APITimeoutError:
+        return "The AI service took too long to respond. Please try again."
+    except APIConnectionError:
+        return "Could not connect to the AI service. Please check your internet connection and try again."
+    except AnthropicError:
+        return "The AI service could not complete your request. Please try again later."
+
+
+def parse_student_request(text):
+    """Turn a student's message into the expected request details, or safe defaults."""
+    # These defaults are returned if the AI reply cannot be parsed or checked.
+    empty_request = {
+        "course_hint": None,
+        "topic": None,
+        "days": [],
+        "time_of_day": None,
+        "wants": "either",
+    }
+    weekdays = {"Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"}
+    system_prompt = """Read the student's message and extract only details the student actually said.
+Never invent or guess details. If course_hint, topic, or time_of_day is unclear, use null.
+Use full weekday names in days, or [] if no days were mentioned. For wants, use "tutor"
+or "study_group" only when the student clearly asks for one; otherwise use "either".
+Reply ONLY with one valid JSON object with exactly these keys and values:
+{
+  "course_hint": string or null,
+  "topic": string or null,
+  "days": list of weekday names or [],
+  "time_of_day": "morning" | "afternoon" | "evening" | null,
+  "wants": "tutor" | "study_group" | "either"
+}
+Do not include markdown or any text outside the JSON object."""
+
+    # Ask the existing helper to get a structured reply from the AI.
+    reply = ask_ai(system_prompt, text)
+    if not isinstance(reply, str):
+        return empty_request
+
+    # Convert the JSON text into Python values; malformed replies use the defaults.
+    try:
+        result = json.loads(reply)
+    except (json.JSONDecodeError, RecursionError):
+        return empty_request
+
+    # Check every field so unexpected AI output never reaches the rest of the app.
+    if not isinstance(result, dict) or set(result) != set(empty_request):
+        return empty_request
+    if not all(
+        result[field] is None or isinstance(result[field], str)
+        for field in ("course_hint", "topic")
+    ):
+        return empty_request
+    if result["time_of_day"] not in (None, "morning", "afternoon", "evening"):
+        return empty_request
+    if not isinstance(result["days"], list) or not all(
+        isinstance(day, str) and day in weekdays for day in result["days"]
+    ):
+        return empty_request
+    if result["wants"] not in ("tutor", "study_group", "either"):
+        return empty_request
+
+    return result
+
+
+def find_matches(parsed_request, connection=None):
+    """Find upcoming, open tutoring slots or study groups matching a parsed request."""
+    if not isinstance(parsed_request, dict):
+        return []
+
+    course_hint = parsed_request.get("course_hint")
+    if course_hint is not None and not isinstance(course_hint, str):
+        return []
+    course_hint = course_hint.strip() if course_hint else ""
+
+    days = parsed_request.get("days", [])
+    if not isinstance(days, list):
+        return []
+    weekdays = {"monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday"}
+    if any(not isinstance(day, str) or day.casefold() not in weekdays for day in days):
+        return []
+    requested_days = {day.casefold() for day in days}
+
+    time_of_day = parsed_request.get("time_of_day")
+    if time_of_day is not None:
+        if not isinstance(time_of_day, str):
+            return []
+        time_of_day = time_of_day.casefold()
+        if time_of_day not in ("morning", "afternoon", "evening"):
+            return []
+
+    wants = parsed_request.get("wants", "either")
+    if wants not in ("tutor", "study_group", "either"):
+        return []
+
+    # Search course codes and titles with a partial, case-insensitive database match.
+    course_filter = ""
+    course_params = ()
+    if course_hint:
+        course_filter = """ AND (
+            c.subject ILIKE %s OR c.number ILIKE %s
+            OR (c.subject || ' ' || c.number) ILIKE %s OR c.title ILIKE %s
+        )"""
+        pattern = f"%{course_hint}%"
+        course_params = (pattern, pattern, pattern, pattern)
+
+    now = datetime.now(timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
+    matches = []
+
+    def add_match(row, kind):
+        # Convert the stored UTC time to the campus timezone before checking the day and hour.
+        start = datetime.fromisoformat(row["starts_at"].replace("Z", "+00:00"))
+        end = datetime.fromisoformat(row["ends_at"].replace("Z", "+00:00"))
+        if start.tzinfo is None:
+            start = start.replace(tzinfo=timezone.utc)
+        if end.tzinfo is None:
+            end = end.replace(tzinfo=timezone.utc)
+        start = start.astimezone(CAMPUS_TIME)
+        end = end.astimezone(CAMPUS_TIME)
+
+        if requested_days and start.strftime("%A").casefold() not in requested_days:
+            return
+        if time_of_day:
+            hour = start.hour
+            matches_time = {
+                "morning": 6 <= hour < 12,
+                "afternoon": 12 <= hour < 17,
+                "evening": 17 <= hour < 22,
+            }[time_of_day]
+            if not matches_time:
+                return
+
+        result = {
+            "type": kind,
+            "name": row["match_name"],
+            "course": f'{row["subject"]} {row["number"]}: {row["title"]}',
+            "day": start.strftime("%A"),
+            "time": (
+                f'{start.strftime("%I:%M %p").lstrip("0")}–'
+                f'{end.strftime("%I:%M %p").lstrip("0")}'
+            ),
+        }
+        if kind == "study_group":
+            result["created_by"] = row["creator_name"]
+        matches.append((start, result))
+
+    db_context = (
+        database.connect(database.database_url())
+        if connection is None
+        else nullcontext(connection)
+    )
+    with db_context as connection:
+        if wants in ("tutor", "either"):
+            tutor_rows = connection.execute(
+                f"""SELECT s.starts_at, s.ends_at, u.name AS match_name,
+                          c.subject, c.number, c.title
+                   FROM tutor_slots s
+                   JOIN users u ON u.id = s.tutor_id AND u.role = 'tutor'
+                   JOIN tutor_courses tc ON tc.tutor_id = s.tutor_id
+                   JOIN courses c ON c.id = tc.course_id
+                   WHERE c.active = 1 AND s.cancelled_at IS NULL AND s.starts_at > %s
+                     AND NOT EXISTS (SELECT 1 FROM bookings b WHERE b.slot_id = s.id)
+                     {course_filter}
+                   ORDER BY s.starts_at""",
+                (now, *course_params),
+            ).fetchall()
+            for row in tutor_rows:
+                add_match(row, "tutor")
+
+        if wants in ("study_group", "either"):
+            group_rows = connection.execute(
+                f"""SELECT g.starts_at, g.ends_at, g.topic AS match_name,
+                          u.name AS creator_name, c.subject, c.number, c.title
+                   FROM study_groups g
+                   JOIN users u ON u.id = g.creator_id
+                   JOIN courses c ON c.id = g.course_id
+                   WHERE c.active = 1 AND g.starts_at > %s
+                     AND (SELECT COUNT(*) FROM study_group_members m WHERE m.group_id = g.id) < g.capacity
+                     {course_filter}
+                   ORDER BY g.starts_at""",
+                (now, *course_params),
+            ).fetchall()
+            for row in group_rows:
+                add_match(row, "study_group")
+
+    return [result for _start, result in sorted(matches, key=lambda match: match[0])]
