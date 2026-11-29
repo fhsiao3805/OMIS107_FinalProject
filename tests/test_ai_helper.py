@@ -1,8 +1,16 @@
+import json
 from unittest.mock import patch
 
 import pytest
 
-from ai_helper import AIRequestError, ask_ai, find_matches, parse_student_request
+from ai_helper import (
+    AIRequestError,
+    STUDY_GUIDE_MAX_TOKENS,
+    ask_ai,
+    find_matches,
+    generate_study_guide,
+    parse_student_request,
+)
 
 
 def test_parse_student_request_returns_valid_details():
@@ -60,6 +68,50 @@ def test_parse_student_request_can_report_ai_failure_to_a_route():
     with patch("ai_helper.ask_ai", side_effect=AIRequestError("AI unavailable")):
         with pytest.raises(AIRequestError, match="AI unavailable"):
             parse_student_request("Need help", raise_on_error=True)
+
+
+def test_generate_study_guide_validates_json_and_uses_larger_token_budget():
+    guide = {
+        "summary": "Review derivatives and their applications. Practice interpreting rates of change.",
+        "key_concepts": ["Derivative", "Chain rule", "Rate of change"],
+        "agenda": [
+            {"minutes": 10, "activity": "Review derivative rules"},
+            {"minutes": 20, "activity": "Work through practice problems"},
+        ],
+        "practice_questions": ["Question one?", "Question two?", "Question three?"],
+    }
+    with patch("ai_helper.ask_ai", return_value=json.dumps(guide)) as ask:
+        assert generate_study_guide("Derivatives and the chain rule", 30) == guide
+
+    assert ask.call_args.kwargs["max_tokens"] == STUDY_GUIDE_MAX_TOKENS
+    assert ask.call_args.kwargs["raise_on_error"] is True
+    assert "30 minutes" in ask.call_args.args[1]
+
+
+def test_generate_study_guide_returns_friendly_error_for_non_course_text():
+    with patch("ai_helper.ask_ai", return_value='{"error":"Not a course topic"}'):
+        assert generate_study_guide("What is the weather?", 30) == {
+            "error": "Please provide course topics for a study guide."
+        }
+
+
+def test_generate_study_guide_rejects_bad_json_and_wrong_agenda_total():
+    with patch("ai_helper.ask_ai", return_value="not JSON"):
+        assert "error" in generate_study_guide("Derivatives", 30)
+
+    guide = {
+        "summary": "Review derivatives and practice using their rules.",
+        "key_concepts": ["Derivative", "Chain rule", "Rate of change"],
+        "agenda": [{"minutes": 29, "activity": "Review derivatives"}],
+        "practice_questions": ["Question one?", "Question two?", "Question three?"],
+    }
+    with patch("ai_helper.ask_ai", return_value=json.dumps(guide)):
+        assert "error" in generate_study_guide("Derivatives", 30)
+
+
+def test_generate_study_guide_returns_friendly_ai_failure():
+    with patch("ai_helper.ask_ai", side_effect=AIRequestError("AI timed out")):
+        assert generate_study_guide("Derivatives", 30) == {"error": "AI timed out"}
 
 
 class FakeResult:

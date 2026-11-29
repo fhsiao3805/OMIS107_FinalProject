@@ -178,7 +178,11 @@ function timeFields() {
 function renderNav() {
   const nav = document.getElementById('nav');
   const u = state.user;
-  const here = location.hash || (location.pathname === '/home' ? '/home' : '#/login');
+  const here = location.hash || (
+    location.pathname === '/home' ? '/home'
+      : location.pathname === '/session-prep' ? '#/session-prep'
+        : '#/login'
+  );
   const link = (href, label) => h('a', { href, ariaCurrent: here === href ? 'page' : null }, label);
   nav.replaceChildren(
     link('/home', 'Find help'),
@@ -186,6 +190,7 @@ function renderNav() {
       ? [
         ...(u.role === 'tutor' ? [link('#/tutor', 'Tutor dashboard')] : []),
         ...(u.role === 'student' ? [link('#/smart-match', 'Smart Match')] : []),
+        link('#/session-prep', 'Session Prep'),
         link('#/schedule', 'My schedule'),
         link('#/profile', 'Profile'),
         ...(u.roles.length > 1
@@ -594,6 +599,96 @@ async function smartMatchPage() {
       results)));
 }
 
+// ---- Session Prep ----
+
+async function sessionPrepPage() {
+  const results = h('div', {}, h('p', { className: 'muted' }, 'Your study guide will appear here.'));
+  const form = h('form', { onsubmit: submitter(async (values) => {
+    results.replaceChildren(h('p', { className: 'muted' }, 'Generating your study guide...'));
+    try {
+      const response = await fetch('/session-prep', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(values),
+      });
+      const data = await response.json().catch(() => ({}));
+      if (!response.ok) throw new Error(data.error ?? 'Could not generate the study guide.');
+      const guide = data.guide;
+      if (!guide || guide.error) {
+        results.replaceChildren(h('p', { className: 'error', role: 'alert' },
+          guide?.error ?? 'Could not generate the study guide.'));
+        return;
+      }
+
+      const guideText = [
+        'Summary',
+        guide.summary,
+        '',
+        'Key concepts',
+        ...guide.key_concepts.map((concept) => `- ${concept}`),
+        '',
+        'Agenda',
+        ...guide.agenda.map((item) => `${item.minutes} minutes: ${item.activity}`),
+        '',
+        'Practice questions',
+        ...guide.practice_questions.map((question, index) => `${index + 1}. ${question}`),
+      ].join('\n');
+      const copyButton = h('button', {
+        className: 'btn secondary',
+        type: 'button',
+        onclick: async () => {
+          try {
+            if (!navigator.clipboard?.writeText) throw new Error('Clipboard access is unavailable.');
+            await navigator.clipboard.writeText(guideText);
+            toast('Study guide copied.');
+          } catch {
+            toast('Could not copy the study guide. Please try again.');
+          }
+        },
+      }, 'Copy to clipboard');
+
+      results.replaceChildren(
+        h('div', { className: 'guide-copy' }, copyButton),
+        h('section', { className: 'card guide-section' },
+          h('h2', {}, 'Summary'),
+          h('p', {}, guide.summary)),
+        h('section', { className: 'card guide-section' },
+          h('h2', {}, 'Key concepts'),
+          h('ul', {}, guide.key_concepts.map((concept) => h('li', {}, concept)))),
+        h('section', { className: 'card guide-section' },
+          h('h2', {}, 'Agenda'),
+          h('ol', {}, guide.agenda.map((item) => h('li', {},
+            h('span', { className: 'badge' }, `${item.minutes} min`),
+            ` ${item.activity}`)))),
+        h('section', { className: 'card guide-section' },
+          h('h2', {}, 'Practice questions'),
+          h('ol', {}, guide.practice_questions.map((question) => h('li', {}, question)))),
+      );
+    } catch (err) {
+      results.replaceChildren(h('p', { className: 'error', role: 'alert' }, err.message));
+    }
+  }) },
+  field('Syllabus or topics', h('textarea', {
+    className: 'session-prep-input',
+    name: 'text',
+    required: true,
+    maxLength: 5000,
+    placeholder: 'Paste your syllabus or topic list here',
+  })),
+  field('Session length', h('select', { name: 'session_minutes', required: true },
+    h('option', { value: '30' }, '30 minutes'),
+    h('option', { value: '60', selected: true }, '60 minutes'),
+    h('option', { value: '90' }, '90 minutes'))),
+  h('button', { className: 'btn', type: 'submit' }, 'Generate'));
+
+  view.replaceChildren(h('div', { className: 'session-prep-page' },
+    h('div', { className: 'intro' },
+      h('h1', {}, 'Session Prep'),
+      h('p', { className: 'muted' }, 'Turn your course topics into a focused study session.')),
+    h('section', { className: 'card' }, form),
+    h('div', { className: 'session-prep-results', 'aria-live': 'polite' }, results)));
+}
+
 // ---- Accounts ----
 
 function loginPage() {
@@ -846,7 +941,11 @@ async function tutorPage() {
 // ---- Router ----
 
 async function route() {
-  const hash = location.hash || (location.pathname === '/home' ? '#/' : '#/login');
+  const hash = location.hash || (
+    location.pathname === '/home' ? '#/'
+      : location.pathname === '/session-prep' ? '#/session-prep'
+        : '#/login'
+  );
   const u = state.user;
   const routes = {
     '#/': findPage,
@@ -855,6 +954,7 @@ async function route() {
     '#/profile': u ? profilePage : loginPage,
     '#/schedule': u ? schedulePage : loginPage,
     '#/smart-match': u?.role === 'student' ? smartMatchPage : loginPage,
+    '#/session-prep': u ? sessionPrepPage : loginPage,
     '#/tutor': u?.role === 'tutor' ? tutorPage : loginPage,
   };
   renderNav();

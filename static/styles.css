@@ -144,6 +144,12 @@ textarea { min-height: 72px; resize: vertical; }
 .smart-understood { background: var(--red-tint); border-radius: 8px; padding: 12px 16px; }
 .smart-understood h2 { margin-bottom: 6px; }
 .smart-understood p { margin: 0; }
+.session-prep-page { display: grid; gap: 18px; margin: 0 auto; max-width: 760px; }
+.session-prep-input { min-height: 220px; }
+.session-prep-results { display: grid; gap: 12px; }
+.guide-copy { display: flex; justify-content: flex-end; }
+.guide-section h2 { margin-bottom: 8px; }
+.guide-section ol, .guide-section ul { margin: 0; padding-left: 22px; }
 
 /* Forms and dashboards */
 .narrow { max-width: 440px; margin: 0 auto; }
