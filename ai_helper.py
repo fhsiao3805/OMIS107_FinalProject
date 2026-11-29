@@ -21,23 +21,33 @@ load_dotenv()
 
 # Change this value to use a different Anthropic model.
 MODEL_NAME = "claude-haiku-5-5"
-REQUEST_TIMEOUT_SECONDS = 30
+REQUEST_TIMEOUT_SECONDS = 20
+PARSE_MAX_TOKENS = 256
+# Reserve the larger output budget for study-guide generation, not request parsing.
+STUDY_GUIDE_MAX_TOKENS = 2048
 CAMPUS_TIME = ZoneInfo("America/Los_Angeles")
 
 
-def ask_ai(system_prompt, user_message):
-    """Send a prompt and message to the AI, returning its reply or a friendly error."""
+class AIRequestError(Exception):
+    """A friendly AI failure that a web route can return without counting the request."""
+
+
+def ask_ai(system_prompt, user_message, max_tokens=PARSE_MAX_TOKENS, *, raise_on_error=False):
+    """Send a prompt and return its reply, or a friendly error if the AI is unavailable."""
     # Keep the secret key in the environment rather than in the source code.
     api_key = os.environ.get("ANTHROPIC_API_KEY")
     if not api_key:
-        return "The AI service is not configured. Please set the ANTHROPIC_API_KEY environment variable."
+        message = "The AI service is not configured. Please set the ANTHROPIC_API_KEY environment variable."
+        if raise_on_error:
+            raise AIRequestError(message)
+        return message
 
     try:
         # The timeout prevents a slow network request from holding up the site indefinitely.
         client = Anthropic(api_key=api_key, timeout=REQUEST_TIMEOUT_SECONDS)
         response = client.messages.create(
             model=MODEL_NAME,
-            max_tokens=1024,
+            max_tokens=max_tokens,
             system=system_prompt,
             messages=[{"role": "user", "content": user_message}],
         )
@@ -47,16 +57,19 @@ def ask_ai(system_prompt, user_message):
             block.text for block in response.content if block.type == "text"
         ).strip()
     except AuthenticationError:
-        return "The AI service rejected the API key. Please check ANTHROPIC_API_KEY."
+        message = "The AI service rejected the API key. Please check ANTHROPIC_API_KEY."
     except APITimeoutError:
-        return "The AI service took too long to respond. Please try again."
+        message = "The AI service took too long to respond. Please try again."
     except APIConnectionError:
-        return "Could not connect to the AI service. Please check your internet connection and try again."
+        message = "Could not connect to the AI service. Please check your internet connection and try again."
     except AnthropicError:
-        return "The AI service could not complete your request. Please try again later."
+        message = "The AI service could not complete your request. Please try again later."
+    if raise_on_error:
+        raise AIRequestError(message)
+    return message
 
 
-def parse_student_request(text):
+def parse_student_request(text, *, raise_on_error=False):
     """Turn a student's message into the expected request details, or safe defaults."""
     # These defaults are returned if the AI reply cannot be parsed or checked.
     empty_request = {
@@ -81,33 +94,43 @@ Reply ONLY with one valid JSON object with exactly these keys and values:
 }
 Do not include markdown or any text outside the JSON object."""
 
-    # Ask the existing helper to get a structured reply from the AI.
-    reply = ask_ai(system_prompt, text)
-    if not isinstance(reply, str):
+    def invalid_reply():
+        if raise_on_error:
+            raise AIRequestError("The AI couldn't understand that request. Please try again.")
         return empty_request
+
+    # Ask the existing helper to get a structured reply from the AI.
+    reply = ask_ai(
+        system_prompt,
+        text,
+        max_tokens=PARSE_MAX_TOKENS,
+        raise_on_error=raise_on_error,
+    )
+    if not isinstance(reply, str):
+        return invalid_reply()
 
     # Convert the JSON text into Python values; malformed replies use the defaults.
     try:
         result = json.loads(reply)
     except (json.JSONDecodeError, RecursionError):
-        return empty_request
+        return invalid_reply()
 
     # Check every field so unexpected AI output never reaches the rest of the app.
     if not isinstance(result, dict) or set(result) != set(empty_request):
-        return empty_request
+        return invalid_reply()
     if not all(
         result[field] is None or isinstance(result[field], str)
         for field in ("course_hint", "topic")
     ):
-        return empty_request
+        return invalid_reply()
     if result["time_of_day"] not in (None, "morning", "afternoon", "evening"):
-        return empty_request
+        return invalid_reply()
     if not isinstance(result["days"], list) or not all(
         isinstance(day, str) and day in weekdays for day in result["days"]
     ):
-        return empty_request
+        return invalid_reply()
     if result["wants"] not in ("tutor", "study_group", "either"):
-        return empty_request
+        return invalid_reply()
 
     return result
 

@@ -579,7 +579,7 @@ async function smartMatchPage() {
     className: 'smart-match-input',
     name: 'text',
     required: true,
-    maxLength: 2000,
+    maxLength: 500,
     placeholder: "Describe what you're struggling with and when you're free",
   })),
   h('button', { className: 'btn', type: 'submit' }, 'Find Matches'));
