@@ -35,6 +35,9 @@ MAX_DURATION = timedelta(hours=4)
 MAX_LEAD = timedelta(days=180)
 MAX_REPEAT_WEEKS = 12
 DAY_SECONDS = 86_400
+AI_RATE_LIMIT_LOCK = 107_002
+AI_REQUESTS_PER_HOUR = 10
+AI_REQUEST_WINDOW_SECONDS = 3_600
 
 OPEN_SLOT = "s.cancelled_at IS NULL AND s.starts_at > %(now)s AND NOT EXISTS (SELECT 1 FROM bookings b WHERE b.slot_id = s.id)"
 MEMBER_COUNT = "(SELECT COUNT(*) FROM study_group_members m WHERE m.group_id = g.id)"
@@ -459,9 +462,56 @@ def create_app(data_dir=None, clock=None, secure_cookies=None, database_url=None
     @app.post("/api/smart-match")
     @student
     def smart_match():
-        text = text_field(body().get("text"), "Description", 2000)
-        parsed_request = ai_helper.parse_student_request(text)
-        matches = ai_helper.find_matches(parsed_request, get_db())
+        raw_text = body().get("text")
+        if isinstance(raw_text, str) and len(raw_text) > 500:
+            raise HttpError(400, "Please keep your description to 500 characters or fewer.")
+        text = text_field(raw_text, "Description", 500)
+
+        connection = get_db()
+        user_id = g.user["id"]
+        current_time = now().timestamp()
+        with connection.transaction():
+            # This per-user database lock keeps simultaneous requests within the same hourly limit.
+            connection.execute(
+                "SELECT pg_advisory_xact_lock(%s, %s)",
+                (AI_RATE_LIMIT_LOCK, user_id),
+            )
+            window_start = current_time - AI_REQUEST_WINDOW_SECONDS
+            connection.execute(
+                "DELETE FROM ai_request_log WHERE requested_at <= %s",
+                (window_start,),
+            )
+            recent_requests = connection.execute(
+                """SELECT requested_at FROM ai_request_log
+                   WHERE user_id = %s AND requested_at > %s
+                   ORDER BY requested_at LIMIT %s""",
+                (user_id, window_start, AI_REQUESTS_PER_HOUR),
+            ).fetchall()
+            if len(recent_requests) >= AI_REQUESTS_PER_HOUR:
+                retry_time = datetime.fromtimestamp(
+                    recent_requests[0]["requested_at"] + AI_REQUEST_WINDOW_SECONDS,
+                    timezone.utc,
+                ).astimezone(CAMPUS_TIME)
+                retry_label = (
+                    f"{retry_time.strftime('%b')} {retry_time.day} at "
+                    f"{retry_time.strftime('%I:%M %p').lstrip('0')} Pacific Time"
+                )
+                raise HttpError(
+                    429,
+                    f"You've reached the limit of {AI_REQUESTS_PER_HOUR} Smart Match requests per hour. "
+                    f"Please try again after {retry_label}.",
+                )
+
+            try:
+                parsed_request = ai_helper.parse_student_request(text, raise_on_error=True)
+            except ai_helper.AIRequestError as err:
+                raise HttpError(503, str(err)) from err
+
+            matches = ai_helper.find_matches(parsed_request, connection)
+            connection.execute(
+                "INSERT INTO ai_request_log (user_id, requested_at) VALUES (%s, %s)",
+                (user_id, current_time),
+            )
         return jsonify(parsedRequest=parsed_request, matches=matches)
 
     # ---- Tutors ----

@@ -4,6 +4,7 @@ from datetime import datetime, timedelta, timezone
 
 import pytest
 
+import ai_helper
 import db as database
 from app import add_weeks, create_app
 
@@ -478,7 +479,7 @@ def test_smart_match_is_student_only_and_returns_understanding(app, monkeypatch)
                 "day": "Thursday", "time": "6:00 PM–7:00 PM"}]
     calls = {}
 
-    def parse_request(text):
+    def parse_request(text, **_kwargs):
         calls["text"] = text
         return parsed
 
@@ -501,3 +502,57 @@ def test_smart_match_is_student_only_and_returns_understanding(app, monkeypatch)
     assert calls["text"] == "OMIS help Thursday"
     assert calls["parsed_request"] == parsed
     assert calls["connection"] is not None
+
+
+def test_smart_match_rejects_text_over_500_characters(app, monkeypatch):
+    called = False
+
+    def parse_request(*_args, **_kwargs):
+        nonlocal called
+        called = True
+        return {}
+
+    monkeypatch.setattr("app.ai_helper.parse_student_request", parse_request)
+    student = User(app, "student")
+    response = student.post("/smart-match", {"text": "x" * 501})
+
+    assert response.status_code == 400
+    assert "500 characters or fewer" in response.json["error"]
+    assert not called
+
+
+def test_failed_smart_match_does_not_count_against_hourly_limit(app, monkeypatch):
+    def fail_request(*_args, **_kwargs):
+        raise ai_helper.AIRequestError("The AI service took too long to respond. Please try again.")
+
+    monkeypatch.setattr("app.ai_helper.parse_student_request", fail_request)
+    student = User(app, "student")
+    response = student.post("/smart-match", {"text": "I need help with CSCI"})
+
+    assert response.status_code == 503
+    assert "took too long" in response.json["error"]
+    with database.connect(app.config["DATABASE_URL"]) as db:
+        assert db.execute("SELECT COUNT(*) FROM ai_request_log").fetchone()[0] == 0
+
+
+def test_smart_match_limits_successful_requests_per_hour(app, monkeypatch):
+    parsed = {"course_hint": None, "topic": None, "days": [], "time_of_day": None, "wants": "either"}
+    calls = 0
+
+    def parse_request(_text, **_kwargs):
+        nonlocal calls
+        calls += 1
+        return parsed
+
+    monkeypatch.setattr("app.ai_helper.parse_student_request", parse_request)
+    monkeypatch.setattr("app.ai_helper.find_matches", lambda *_args: [])
+    student = User(app, "student")
+
+    for _ in range(10):
+        assert student.post("/smart-match", {"text": "Find me help"}).status_code == 200
+
+    limited = student.post("/smart-match", {"text": "One more request"})
+    assert limited.status_code == 429
+    assert "try again after" in limited.json["error"]
+    assert "Pacific Time" in limited.json["error"]
+    assert calls == 10

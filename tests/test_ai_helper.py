@@ -1,6 +1,8 @@
 from unittest.mock import patch
 
-from ai_helper import find_matches, parse_student_request
+import pytest
+
+from ai_helper import AIRequestError, ask_ai, find_matches, parse_student_request
 
 
 def test_parse_student_request_returns_valid_details():
@@ -42,6 +44,22 @@ def test_parse_student_request_returns_defaults_for_invalid_fields():
             "time_of_day": None,
             "wants": "either",
         }
+
+
+def test_smart_request_uses_short_ai_timeout_and_token_budget(monkeypatch):
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "test-key")
+    with patch("ai_helper.Anthropic") as anthropic_client:
+        anthropic_client.return_value.messages.create.return_value.content = []
+        assert ask_ai("system", "hello") == ""
+        anthropic_client.assert_called_once_with(api_key="test-key", timeout=20)
+        anthropic_client.return_value.messages.create.assert_called_once()
+        assert anthropic_client.return_value.messages.create.call_args.kwargs["max_tokens"] == 256
+
+
+def test_parse_student_request_can_report_ai_failure_to_a_route():
+    with patch("ai_helper.ask_ai", side_effect=AIRequestError("AI unavailable")):
+        with pytest.raises(AIRequestError, match="AI unavailable"):
+            parse_student_request("Need help", raise_on_error=True)
 
 
 class FakeResult:
