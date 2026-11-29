@@ -529,60 +529,61 @@ async function findPage() {
 
 // ---- Smart Match ----
 
+/** The student describes what they need; Claude suggests one open tutor slot, which they can book. */
 async function smartMatchPage() {
-  const results = h('div', {}, h('p', { className: 'muted' }, 'Your matches will appear here.'));
-  const form = h('form', { onsubmit: submitter(async ({ text }) => {
-    results.replaceChildren(h('p', { className: 'muted' }, 'Finding matches...'));
-    try {
-      const data = await api('/smart-match', { method: 'POST', body: { text } });
-      const parsed = data.parsedRequest;
-      const days = Array.isArray(parsed.days) ? parsed.days : [];
-      const when = [days.join(', '), parsed.time_of_day].filter(Boolean).join(' ') || 'Not specified';
-      const wants = {
-        tutor: 'A tutor',
-        study_group: 'A study group',
-        either: 'A tutor or study group',
-      }[parsed.wants] ?? 'Not specified';
-      const matches = Array.isArray(data.matches) ? data.matches : [];
+  const matchResults = h('div', { className: 'session-prep-results' });
 
-      results.replaceChildren(
-        h('div', { className: 'smart-understood' },
-          h('h2', {}, 'What the AI understood'),
-          h('p', {}, `Course: ${parsed.course_hint || 'Not specified'}`),
-          h('p', {}, `Topic: ${parsed.topic || 'Not specified'}`),
-          h('p', {}, `When: ${when}`),
-          h('p', {}, `Looking for: ${wants}`)),
-        h('h2', {}, 'Matches'),
-        matches.length
-          ? h('div', { className: 'listing' }, matches.map((match) => h('article', { className: 'session' },
-            h('div', {},
-              h('h3', {}, match.name),
-              h('p', {}, `${match.type === 'study_group' ? 'Study group' : 'Tutor'} · ${match.course}`),
-              h('p', {}, `${match.day} · ${match.time}`),
-              match.created_by && h('p', { className: 'muted' }, `Started by ${match.created_by}`)))))
-          : h('div', { className: 'empty' }, 'No matches found. Try changing your request or availability.'),
-      );
-    } catch (err) {
-      results.replaceChildren(h('p', { className: 'error', role: 'alert' }, err.message));
+  function renderMatch(data) {
+    const s = data.suggestion;
+    let answer = null;
+    if (data.reason) {
+      const bookButton = s && h('button', {
+        className: 'btn',
+        type: 'button',
+        onclick: () => bookSlotDialog(s, s.courses, () => bookButton.replaceWith(h('span', { className: 'badge' }, 'Booked'))),
+      }, 'Book');
+      answer = h('section', { className: 'card ai-answer' },
+        h('div', { className: 'ai-answer-head' }, aiIcon(), h('h2', {}, s ? 'Suggested session' : 'No session fits yet')),
+        h('p', {}, data.reason),
+        s && h('article', { className: 'session' },
+          h('div', {},
+            h('h3', {}, when(s)),
+            h('p', {}, `${s.tutorName} · ${s.courses.map(courseCode).join(', ')}`),
+            h('p', { className: 'muted' }, s.location),
+            s.tutorNote && h('p', {}, `"${s.tutorNote}"`)),
+          h('div', { className: 'actions' }, bookButton)),
+        s && h('p', { className: 'muted small' }, 'Nothing is booked until you press Book and confirm.'));
     }
-  }) },
-  field('Describe what you need help with', h('textarea', {
-    className: 'smart-match-input',
+    matchResults.replaceChildren(...[answer, data.aiMessages && aiMessagesPanel(data.aiMessages)].filter(Boolean));
+  }
+
+  const matchChat = aiChatBox({
+    title: 'Find the right help',
+    subtitle: 'Describe what you are stuck on and when you are free. AI suggests one open tutor slot.',
+    greeting: 'Tell me what you are struggling with and when you are free, I will look through the open tutor slots and suggest the one that fits best.',
     name: 'text',
-    required: true,
     maxLength: 500,
-    placeholder: "Describe what you're struggling with and when you're free",
-  })),
-  h('button', { className: 'btn', type: 'submit' }, 'Find Matches'));
+    placeholder: 'What are you struggling with, and when are you free?',
+    onSend: async ({ text }) => {
+      matchResults.replaceChildren();
+      const response = await fetch('/api/smart-match/suggest', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ text }),
+      });
+      const data = await response.json().catch(() => ({}));
+      renderMatch(data);
+      if (!response.ok) throw new Error(data.error ?? 'Could not find a match. Please try again.');
+      return data.suggestion ? 'I found a session that fits. See my suggestion below.' : 'Nothing fits right now. See below for why.';
+    },
+  });
 
   view.replaceChildren(h('div', { className: 'smart-match-page' },
     h('div', { className: 'intro' },
       h('h1', {}, 'Smart Match'),
       h('p', { className: 'muted' }, 'Tell us what you need and when you are available.')),
-    h('section', { className: 'card' }, form),
-    h('section', { className: 'card smart-match-results', 'aria-live': 'polite' },
-      h('h2', {}, 'Results'),
-      results)));
+    matchChat,
+    matchResults));
 }
 
 // ---- Booking ----
@@ -726,63 +727,12 @@ async function sessionPrepPage() {
     },
   });
 
-  const matchResults = h('div', { className: 'session-prep-results' });
-
-  function renderMatch(data) {
-    const s = data.suggestion;
-    let answer = null;
-    if (data.reason) {
-      const bookButton = s && h('button', {
-        className: 'btn',
-        type: 'button',
-        onclick: () => bookSlotDialog(s, s.courses, () => bookButton.replaceWith(h('span', { className: 'badge' }, 'Booked'))),
-      }, 'Book');
-      answer = h('section', { className: 'card ai-answer' },
-        h('div', { className: 'ai-answer-head' }, aiIcon(), h('h2', {}, s ? 'Suggested session' : 'No session fits yet')),
-        h('p', {}, data.reason),
-        s && h('article', { className: 'session' },
-          h('div', {},
-            h('h3', {}, when(s)),
-            h('p', {}, `${s.tutorName} · ${s.courses.map(courseCode).join(', ')}`),
-            h('p', { className: 'muted' }, s.location),
-            s.tutorNote && h('p', {}, `"${s.tutorNote}"`)),
-          h('div', { className: 'actions' }, bookButton)),
-        s && h('p', { className: 'muted small' }, 'Nothing is booked until you press Book and confirm.'));
-    }
-    matchResults.replaceChildren(...[answer, data.aiMessages && aiMessagesPanel(data.aiMessages)].filter(Boolean));
-  }
-
-  const canBook = state.user.role === 'student';
-  const matchChat = canBook && aiChatBox({
-    title: 'Find the right help',
-    subtitle: 'Describe what you are stuck on and when you are free. AI suggests one open tutor slot.',
-    greeting: 'Tell me what you are struggling with and when you are free, for example "I\'m falling behind on SQL joins and need someone free Thursday evenings." I will look through the open tutor slots and suggest the one that fits best. I never book anything for you.',
-    name: 'text',
-    maxLength: 500,
-    placeholder: 'What are you struggling with, and when are you free?',
-    onSend: async ({ text }) => {
-      matchResults.replaceChildren();
-      const response = await fetch('/api/session-prep/match', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ text }),
-      });
-      const data = await response.json().catch(() => ({}));
-      renderMatch(data);
-      if (!response.ok) throw new Error(data.error ?? 'Could not find a match. Please try again.');
-      return data.suggestion ? 'I found a session that fits. See my suggestion below.' : 'Nothing fits right now. See below for why.';
-    },
-  });
-
   view.replaceChildren(h('div', { className: 'session-prep-page' },
     h('div', { className: 'intro' },
       h('h1', {}, 'Session Prep'),
-      h('p', { className: 'muted' }, 'Turn your course topics into a focused study session, or find a tutor who can help.')),
+      h('p', { className: 'muted' }, 'Turn your course topics into a focused study session.')),
     guideChat,
-    guideResults,
-    matchChat || (state.user.roles.includes('student')
-      && h('p', { className: 'muted' }, 'Switch to the student view to get matched with an open tutor slot.')),
-    matchResults));
+    guideResults));
 }
 
 // ---- Accounts ----

@@ -467,91 +467,22 @@ def test_hostile_input_is_data_and_bad_input_is_400(app):
     assert s.get("/no-such-route").json["error"] == "Not found."
 
 
-def test_smart_match_is_student_only_and_returns_understanding(app, monkeypatch):
-    parsed = {
-        "course_hint": "OMIS 105",
-        "topic": "project planning",
-        "days": ["Thursday"],
-        "time_of_day": "evening",
-        "wants": "tutor",
-    }
-    matches = [{"type": "tutor", "name": "Pat Doe", "course": "OMIS 105: Project Management",
-                "day": "Thursday", "time": "6:00 PM–7:00 PM"}]
-    calls = {}
-
-    def parse_request(text, **_kwargs):
-        calls["text"] = text
-        return parsed
-
-    def match_request(parsed_request, connection):
-        calls["parsed_request"] = parsed_request
-        calls["connection"] = connection
-        return matches
-
-    monkeypatch.setattr("app.ai_helper.parse_student_request", parse_request)
-    monkeypatch.setattr("app.ai_helper.find_matches", match_request)
-
-    anonymous = app.test_client()
-    assert anonymous.post("/api/smart-match", json={"text": "OMIS help Thursday"}).status_code == 401
-    assert User(app, "tutor").post("/smart-match", {"text": "OMIS help Thursday"}).status_code == 403
-
-    student = User(app, "student")
-    response = student.post("/smart-match", {"text": "OMIS help Thursday"})
-    assert response.status_code == 200
-    assert response.json == {"parsedRequest": parsed, "matches": matches}
-    assert calls["text"] == "OMIS help Thursday"
-    assert calls["parsed_request"] == parsed
-    assert calls["connection"] is not None
-
-
-def test_smart_match_rejects_text_over_500_characters(app, monkeypatch):
-    called = False
-
-    def parse_request(*_args, **_kwargs):
-        nonlocal called
-        called = True
-        return {}
-
-    monkeypatch.setattr("app.ai_helper.parse_student_request", parse_request)
-    student = User(app, "student")
-    response = student.post("/smart-match", {"text": "x" * 501})
-
-    assert response.status_code == 400
-    assert "500 characters or fewer" in response.json["error"]
-    assert not called
-
-
-def test_failed_smart_match_does_not_count_against_hourly_limit(app, monkeypatch):
-    def fail_request(*_args, **_kwargs):
-        raise ai_helper.AIRequestError("The AI service took too long to respond. Please try again.")
-
-    monkeypatch.setattr("app.ai_helper.parse_student_request", fail_request)
-    student = User(app, "student")
-    response = student.post("/smart-match", {"text": "I need help with CSCI"})
-
-    assert response.status_code == 503
-    assert "took too long" in response.json["error"]
-    with database.connect(app.config["DATABASE_URL"]) as db:
-        assert db.execute("SELECT COUNT(*) FROM ai_request_log").fetchone()[0] == 0
-
-
 def test_smart_match_and_session_prep_share_hourly_limit(app, monkeypatch):
-    parsed = {"course_hint": None, "topic": None, "days": [], "time_of_day": None, "wants": "either"}
     calls = 0
 
-    def parse_request(_text, **_kwargs):
+    def pick(*_args):
         nonlocal calls
         calls += 1
-        return parsed
+        return {"slot_id": None, "reason": "Nothing fits.", "exchange": None}
 
-    monkeypatch.setattr("app.ai_helper.parse_student_request", parse_request)
-    monkeypatch.setattr("app.ai_helper.find_matches", lambda *_args: [])
+    monkeypatch.setattr("app.ai_helper.pick_tutor_slot", pick)
+    tutor_with_slot(app, 24)  # with no open slots, Claude isn't asked and nothing is counted
     student = User(app, "student")
 
     for _ in range(10):
-        assert student.post("/smart-match", {"text": "Find me help"}).status_code == 200
+        assert student.post("/smart-match/suggest", {"text": "Find me help"}).status_code == 200
 
-    limited = student.post("/smart-match", {"text": "One more request"})
+    limited = student.post("/smart-match/suggest", {"text": "One more request"})
     assert limited.status_code == 429
     assert "try again after" in limited.json["error"]
     assert "Pacific Time" in limited.json["error"]
@@ -654,7 +585,7 @@ def ai_counted(app):
         return db.execute("SELECT COUNT(*) FROM ai_request_log").fetchone()[0]
 
 
-def test_session_prep_match_suggests_an_open_slot_without_booking(app, monkeypatch):
+def test_smart_match_suggest_suggests_an_open_slot_without_booking(app, monkeypatch):
     tutor, slot_id = tutor_with_slot(app, 24)
     tutor.put(f"/tutor/slots/{slot_id}/note", {"tutorNote": "SQL joins"})
     booked = tutor.post("/tutor/slots", {**span(48), "location": "Library"}).json["ids"][0]
@@ -666,12 +597,12 @@ def test_session_prep_match_suggests_an_open_slot_without_booking(app, monkeypat
         return {"slot_id": slot_id, "reason": "Pat teaches CSCI 10.", "exchange": EXCHANGE}
 
     monkeypatch.setattr("app.ai_helper.pick_tutor_slot", pick)
-    assert app.test_client().post("/api/session-prep/match", json={"text": "help"}).status_code == 401
-    assert tutor.post("/session-prep/match", {"text": "help"}).status_code == 403
+    assert app.test_client().post("/api/smart-match/suggest", json={"text": "help"}).status_code == 401
+    assert tutor.post("/smart-match/suggest", {"text": "help"}).status_code == 403
 
     student = User(app, "student")
-    assert student.post("/session-prep/match", {"text": "x" * 501}).status_code == 400
-    res = student.post("/session-prep/match", {"text": "  recursion on Wednesday  "})
+    assert student.post("/smart-match/suggest", {"text": "x" * 501}).status_code == 400
+    res = student.post("/smart-match/suggest", {"text": "  recursion on Wednesday  "})
     assert res.status_code == 200
     assert seen["text"] == "recursion on Wednesday"
     assert [s["id"] for s in seen["slots"]] == [slot_id]  # booked slots aren't offered
@@ -689,38 +620,38 @@ def test_session_prep_match_suggests_an_open_slot_without_booking(app, monkeypat
     assert student.get("/me/schedule").json["bookings"] == []  # nothing is booked automatically
 
 
-def test_session_prep_match_with_no_pick_or_no_slots(app, monkeypatch):
+def test_smart_match_suggest_with_no_pick_or_no_slots(app, monkeypatch):
     calls = []
     monkeypatch.setattr("app.ai_helper.pick_tutor_slot", lambda *a: calls.append(a) or {"slot_id": None, "reason": "Nothing fits.", "exchange": EXCHANGE})
     student = User(app, "student")
 
-    res = student.post("/session-prep/match", {"text": "SQL"})
+    res = student.post("/smart-match/suggest", {"text": "SQL"})
     assert res.json["suggestion"] is None and "no open tutor slots" in res.json["reason"]
     assert calls == [] and ai_counted(app) == 0  # Claude isn't asked when there's nothing to pick
 
     tutor_with_slot(app, 24)
-    res = student.post("/session-prep/match", {"text": "SQL"})
+    res = student.post("/smart-match/suggest", {"text": "SQL"})
     assert res.json["suggestion"] is None and res.json["reason"] == "Nothing fits."
 
 
-def test_session_prep_match_failure_shows_messages_and_is_not_counted(app, monkeypatch):
+def test_smart_match_suggest_failure_shows_messages_and_is_not_counted(app, monkeypatch):
     tutor_with_slot(app, 24)
 
     def fail(*_args):
         raise ai_helper.AIRequestError("The AI's answer couldn't be read. Please try again.", EXCHANGE)
 
     monkeypatch.setattr("app.ai_helper.pick_tutor_slot", fail)
-    res = User(app, "student").post("/session-prep/match", {"text": "SQL"})
+    res = User(app, "student").post("/smart-match/suggest", {"text": "SQL"})
     assert res.status_code == 503
     assert res.json == {"error": "The AI's answer couldn't be read. Please try again.", "aiMessages": EXCHANGE}
     assert ai_counted(app) == 0
 
 
-def test_session_prep_match_hides_messages_when_debug_is_off(tmp_path, database_url, monkeypatch):
+def test_smart_match_suggest_hides_messages_when_debug_is_off(tmp_path, database_url, monkeypatch):
     quiet = create_app(data_dir=tmp_path, clock=lambda: NOW, database_url=database_url, show_ai_messages=False)
     db = database.connect(database_url)
     db.execute("INSERT INTO courses (id, subject, number, title, department, school, source_url) VALUES (1, 'CSCI', '10', 'Intro', 'MCS', 'CAS', 'https://x/')")
     db.close()
     tutor_with_slot(quiet, 24)
     monkeypatch.setattr("app.ai_helper.pick_tutor_slot", lambda *a: {"slot_id": None, "reason": "r", "exchange": EXCHANGE})
-    assert User(quiet, "student").post("/session-prep/match", {"text": "SQL"}).json["aiMessages"] is None
+    assert User(quiet, "student").post("/smart-match/suggest", {"text": "SQL"}).json["aiMessages"] is None
