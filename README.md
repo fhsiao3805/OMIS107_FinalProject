@@ -104,13 +104,28 @@ The AI only interprets the request; it does not select or invent tutors or group
 
 Students and tutors can paste a syllabus excerpt or topic list and choose a 30-, 60-, or 90-minute session. The AI is asked to use only those topics and return a summary, 3–5 key concepts, a timed agenda, and 3 practice questions. The app checks the response structure and that agenda minutes add up to the selected session length. The requested 2–3 sentence summary is checked for non-empty text, but its sentence count is not enforced.
 
+Both Session Prep tools are styled as AI chat boxes.
+
+### Find the right help (Session Prep)
+
+Below the study guide, students can describe in plain language what they are struggling with and when they are free, for example "I'm falling behind on SQL joins and need someone free Thursday evenings."
+
+1. The app loads up to 100 upcoming open tutor slots from PostgreSQL. Booked or cancelled slots, and the student's own slots, are left out. Each slot carries the tutor's name, the courses they teach, the time in Pacific Time, the location, and the tutor's message.
+2. The student's text and that list go to Claude in one request, with today's date. Claude must reply in a fixed JSON shape (structured outputs): the id of the one slot that fits best, or `null` when none fits, plus a short reason written to the student.
+3. The app checks that the id is one of the slots it sent, then shows the reason and the suggested slot below the chat box.
+4. The suggestion's **Book** button opens the regular booking form. Nothing is ever booked automatically.
+
+When there are no open slots, the app answers without calling Claude, and the request isn't counted toward the hourly limit.
+
+**Seeing the messages sent to and from Claude:** with `AI_DEBUG=1`, the page shows a "Debug: messages sent to and from Claude" panel under each answer, and the server logs the same exchange. The panel shows the model and settings, the system prompt, the user message with the slot list, and Claude's raw reply, stop reason and token usage. It appears even when Claude's reply can't be used. `AI_DEBUG` defaults to on when running locally and off on Cloud Run; set `AI_DEBUG=0` or `AI_DEBUG=1` to choose explicitly.
+
 ### Safety and cost controls
 
-- Smart Match input is limited to **500 characters**; Session Prep input is limited to **5,000 characters**. Both limits are enforced by the server.
-- Each logged-in user can make **10 AI requests per rolling hour**, shared by Smart Match and Session Prep. The count is stored in PostgreSQL in `ai_request_log`; a database lock keeps concurrent Cloud Run instances coordinated. Calls that fail with an AI error are not counted, and the limit message includes when to try again.
-- AI requests have a **20-second timeout**. Smart Match parsing has a **256-token** output limit; Session Prep has a **2,048-token** limit.
+- Smart Match and Find the right help input is limited to **500 characters**; Session Prep study guide input is limited to **5,000 characters**. All limits are enforced by the server.
+- Each logged-in user can make **10 AI requests per rolling hour**, shared by Smart Match and both Session Prep tools. The count is stored in PostgreSQL in `ai_request_log`; a database lock keeps concurrent Cloud Run instances coordinated. Calls that fail with an AI error are not counted, and the limit message includes when to try again.
+- AI requests have a **20-second timeout**. Smart Match parsing has a **256-token** output limit; the Session Prep study guide and slot pick each have a **2,048-token** limit.
 - AI and user text is inserted into the page as text, not interpreted as HTML. Routes return friendly errors for AI failures and invalid requests.
-- Smart Match is restricted to logged-in students. Session Prep is restricted to logged-in students and tutors.
+- Smart Match and Find the right help are restricted to logged-in students. The Session Prep study guide is restricted to logged-in students and tutors.
 - `db.py` defines `ai_request_log` alongside the other tables. The app creates missing tables at startup when it can connect to the database.
 
 ### Architecture and request flow
@@ -130,6 +145,9 @@ Smart Match: student text -> app.py auth/limits -> ai_helper.py parses request
 
 Session Prep: pasted topics + session length -> app.py auth/limits
               -> ai_helper.py requests and validates a guide -> guide shown in the page
+
+Find the right help: student text -> app.py auth/limits -> open slots from PostgreSQL
+                     -> ai_helper.py asks Claude to pick one -> suggestion + Book button in the page
 
 Successful requests from either flow -> PostgreSQL ai_request_log
 ```

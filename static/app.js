@@ -441,21 +441,7 @@ async function findPage() {
 
   const refresh = () => { renderRight(); loadCourses(true); };
 
-  function bookSlot(slot, courses) {
-    modal('Book this time', (close) => h('form', { onsubmit: submitter(async ({ courseId, note, file }) => {
-      const res = await api(`/slots/${slot.id}/book`, { method: 'POST', body: withFile({ courseId, note }, file) });
-      close();
-      toast(res.fileError ?? 'Booked. It is on your schedule now.');
-      refresh();
-    }) },
-    h('p', {}, `${when(slot)} with ${slot.tutorName}`),
-    h('p', { className: 'muted small' }, slot.location),
-    slot.tutorNote && h('p', { className: 'muted small' }, `${slot.tutorName}'s message: "${slot.tutorNote}"`),
-    field('Course', h('select', { name: 'courseId', required: true }, courses.map((c) => h('option', { value: c.id }, `${courseCode(c)} ${c.title}`)))),
-    field(STUDENT_MESSAGE_LABEL, h('textarea', { name: 'note', maxLength: 500 })),
-    fileField(),
-    dialogButtons(close, 'Confirm booking')));
-  }
+  const bookSlot = (slot, courses) => bookSlotDialog(slot, courses, refresh);
 
   function createGroup(selected) {
     if (!state.user) return needLogin();
@@ -599,13 +585,134 @@ async function smartMatchPage() {
       results)));
 }
 
+// ---- Booking ----
+
+/** The booking form for a tutor slot. Nothing is booked until the student confirms it here. */
+function bookSlotDialog(slot, courses, onBooked) {
+  modal('Book this time', (close) => h('form', { onsubmit: submitter(async ({ courseId, note, file }) => {
+    const res = await api(`/slots/${slot.id}/book`, { method: 'POST', body: withFile({ courseId, note }, file) });
+    close();
+    toast(res.fileError ?? 'Booked. It is on your schedule now.');
+    onBooked();
+  }) },
+  h('p', {}, `${when(slot)} with ${slot.tutorName}`),
+  h('p', { className: 'muted small' }, slot.location),
+  slot.tutorNote && h('p', { className: 'muted small' }, `${slot.tutorName}'s message: "${slot.tutorNote}"`),
+  field('Course', h('select', { name: 'courseId', required: true }, courses.map((c) => h('option', { value: c.id }, `${courseCode(c)} ${c.title}`)))),
+  field(STUDENT_MESSAGE_LABEL, h('textarea', { name: 'note', maxLength: 500 })),
+  fileField(),
+  dialogButtons(close, 'Confirm booking')));
+}
+
 // ---- Session Prep ----
 
+const aiIcon = () => h('img', { className: 'ai-icon', src: '/static/ai-sparkle.svg', alt: 'AI', width: 28, height: 28 });
+
+/** A chat-style box: the conversation so far, then a composer. `onSend(values)` returns the
+ *  assistant's reply (text or nodes) or throws an Error whose message is shown as the reply. */
+function aiChatBox({ title, subtitle, greeting, name, placeholder, maxLength, controls = [], onSend }) {
+  const bubble = (who, ...content) => h('div', { className: `bubble ${who}` }, ...content);
+  const thread = h('div', { className: 'ai-chat-thread', ariaLive: 'polite' }, bubble('ai', greeting));
+  const input = h('textarea', { className: 'ai-chat-input', name, required: true, maxLength, placeholder, rows: 3, ariaLabel: title });
+  const send = h('button', { className: 'btn', type: 'submit' }, 'Send');
+  const form = h('form', {
+    className: 'ai-chat-composer',
+    onsubmit: async (event) => {
+      event.preventDefault();
+      const values = formData(form);
+      const text = values[name].trim();
+      if (!text || send.disabled) return;
+      send.disabled = true;
+      thread.append(bubble('user', text));
+      const pending = bubble('ai', h('span', { className: 'typing', ariaLabel: 'Thinking' }, h('span'), h('span'), h('span')));
+      thread.append(pending);
+      input.value = '';
+      thread.scrollTop = thread.scrollHeight;
+      try {
+        pending.replaceWith(bubble('ai', await onSend(values)));
+      } catch (err) {
+        pending.replaceWith(bubble('ai error', err.message));
+        input.value = text; // let them fix and resend it
+      } finally {
+        send.disabled = false;
+        thread.scrollTop = thread.scrollHeight;
+      }
+    },
+  },
+  input,
+  h('div', { className: 'ai-chat-controls' }, controls, h('span', { className: 'muted small' }, 'Enter to send · Shift+Enter for a new line'), send));
+  input.addEventListener('keydown', (event) => {
+    if (event.key === 'Enter' && !event.shiftKey && !event.isComposing) { event.preventDefault(); form.requestSubmit(); }
+  });
+  return h('section', { className: 'ai-chat' },
+    h('header', { className: 'ai-chat-header' }, aiIcon(), h('div', {}, h('h2', {}, title), h('p', { className: 'muted small' }, subtitle))),
+    thread, form);
+}
+
+/** The exact request sent to Claude and the reply it gave, for debugging. */
+function aiMessagesPanel(messages) {
+  const { request, response } = messages;
+  const block = (label, text) => [h('h4', {}, label), h('pre', {}, text)];
+  return h('details', { className: 'ai-debug', open: true },
+    h('summary', {}, 'Debug: messages sent to and from Claude'),
+    h('h3', {}, 'Sent to Claude'),
+    block('Model and settings', JSON.stringify({ model: request.model, max_tokens: request.max_tokens, output_config: request.output_config }, null, 2)),
+    block('System prompt', request.system),
+    request.messages.map((m) => block(`Message (${m.role})`, m.content)),
+    h('h3', {}, 'Received from Claude'),
+    response
+      ? [block('Reply', response.text || '(no text)'),
+        block('Details', JSON.stringify({ id: response.id, model: response.model, stop_reason: response.stop_reason, usage: response.usage }, null, 2))]
+      : h('p', { className: 'muted small' }, 'No reply: the request failed before Claude answered.'));
+}
+
 async function sessionPrepPage() {
-  const results = h('div', {}, h('p', { className: 'muted' }, 'Your study guide will appear here.'));
-  const form = h('form', { onsubmit: submitter(async (values) => {
-    results.replaceChildren(h('p', { className: 'muted' }, 'Generating your study guide...'));
-    try {
+  const guideResults = h('div', { className: 'session-prep-results' });
+
+  function renderGuide(guide) {
+    const guideText = [
+      'Summary', guide.summary, '',
+      'Key concepts', ...guide.key_concepts.map((concept) => `- ${concept}`), '',
+      'Agenda', ...guide.agenda.map((item) => `${item.minutes} minutes: ${item.activity}`), '',
+      'Practice questions', ...guide.practice_questions.map((question, index) => `${index + 1}. ${question}`),
+    ].join('\n');
+    const copyButton = h('button', {
+      className: 'btn secondary',
+      type: 'button',
+      onclick: async () => {
+        try {
+          if (!navigator.clipboard?.writeText) throw new Error('Clipboard access is unavailable.');
+          await navigator.clipboard.writeText(guideText);
+          toast('Study guide copied.');
+        } catch {
+          toast('Could not copy the study guide. Please try again.');
+        }
+      },
+    }, 'Copy to clipboard');
+    guideResults.replaceChildren(
+      h('div', { className: 'guide-copy' }, copyButton),
+      h('section', { className: 'card guide-section' }, h('h2', {}, 'Summary'), h('p', {}, guide.summary)),
+      h('section', { className: 'card guide-section' }, h('h2', {}, 'Key concepts'),
+        h('ul', {}, guide.key_concepts.map((concept) => h('li', {}, concept)))),
+      h('section', { className: 'card guide-section' }, h('h2', {}, 'Agenda'),
+        h('ol', {}, guide.agenda.map((item) => h('li', {}, h('span', { className: 'badge' }, `${item.minutes} min`), ` ${item.activity}`)))),
+      h('section', { className: 'card guide-section' }, h('h2', {}, 'Practice questions'),
+        h('ol', {}, guide.practice_questions.map((question) => h('li', {}, question)))),
+    );
+  }
+
+  const guideChat = aiChatBox({
+    title: 'Study guide',
+    subtitle: 'Paste a syllabus or topic list and get a plan for your session.',
+    greeting: 'Hi! Paste your syllabus or the topics you are covering, choose how long your session is, and I will put together a summary, key concepts, an agenda and practice questions.',
+    name: 'text',
+    maxLength: 5000,
+    placeholder: 'Paste your syllabus or topic list here',
+    controls: h('select', { name: 'session_minutes', ariaLabel: 'Session length' },
+      h('option', { value: '30' }, '30 minutes'),
+      h('option', { value: '60', selected: true }, '60 minutes'),
+      h('option', { value: '90' }, '90 minutes')),
+    onSend: async (values) => {
       const response = await fetch('/session-prep', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -613,80 +720,69 @@ async function sessionPrepPage() {
       });
       const data = await response.json().catch(() => ({}));
       if (!response.ok) throw new Error(data.error ?? 'Could not generate the study guide.');
-      const guide = data.guide;
-      if (!guide || guide.error) {
-        results.replaceChildren(h('p', { className: 'error', role: 'alert' },
-          guide?.error ?? 'Could not generate the study guide.'));
-        return;
-      }
+      if (!data.guide || data.guide.error) throw new Error(data.guide?.error ?? 'Could not generate the study guide.');
+      renderGuide(data.guide);
+      return `Here is your ${values.session_minutes}-minute study guide. It is below this box.`;
+    },
+  });
 
-      const guideText = [
-        'Summary',
-        guide.summary,
-        '',
-        'Key concepts',
-        ...guide.key_concepts.map((concept) => `- ${concept}`),
-        '',
-        'Agenda',
-        ...guide.agenda.map((item) => `${item.minutes} minutes: ${item.activity}`),
-        '',
-        'Practice questions',
-        ...guide.practice_questions.map((question, index) => `${index + 1}. ${question}`),
-      ].join('\n');
-      const copyButton = h('button', {
-        className: 'btn secondary',
+  const matchResults = h('div', { className: 'session-prep-results' });
+
+  function renderMatch(data) {
+    const s = data.suggestion;
+    let answer = null;
+    if (data.reason) {
+      const bookButton = s && h('button', {
+        className: 'btn',
         type: 'button',
-        onclick: async () => {
-          try {
-            if (!navigator.clipboard?.writeText) throw new Error('Clipboard access is unavailable.');
-            await navigator.clipboard.writeText(guideText);
-            toast('Study guide copied.');
-          } catch {
-            toast('Could not copy the study guide. Please try again.');
-          }
-        },
-      }, 'Copy to clipboard');
-
-      results.replaceChildren(
-        h('div', { className: 'guide-copy' }, copyButton),
-        h('section', { className: 'card guide-section' },
-          h('h2', {}, 'Summary'),
-          h('p', {}, guide.summary)),
-        h('section', { className: 'card guide-section' },
-          h('h2', {}, 'Key concepts'),
-          h('ul', {}, guide.key_concepts.map((concept) => h('li', {}, concept)))),
-        h('section', { className: 'card guide-section' },
-          h('h2', {}, 'Agenda'),
-          h('ol', {}, guide.agenda.map((item) => h('li', {},
-            h('span', { className: 'badge' }, `${item.minutes} min`),
-            ` ${item.activity}`)))),
-        h('section', { className: 'card guide-section' },
-          h('h2', {}, 'Practice questions'),
-          h('ol', {}, guide.practice_questions.map((question) => h('li', {}, question)))),
-      );
-    } catch (err) {
-      results.replaceChildren(h('p', { className: 'error', role: 'alert' }, err.message));
+        onclick: () => bookSlotDialog(s, s.courses, () => bookButton.replaceWith(h('span', { className: 'badge' }, 'Booked'))),
+      }, 'Book');
+      answer = h('section', { className: 'card ai-answer' },
+        h('div', { className: 'ai-answer-head' }, aiIcon(), h('h2', {}, s ? 'Suggested session' : 'No session fits yet')),
+        h('p', {}, data.reason),
+        s && h('article', { className: 'session' },
+          h('div', {},
+            h('h3', {}, when(s)),
+            h('p', {}, `${s.tutorName} · ${s.courses.map(courseCode).join(', ')}`),
+            h('p', { className: 'muted' }, s.location),
+            s.tutorNote && h('p', {}, `"${s.tutorNote}"`)),
+          h('div', { className: 'actions' }, bookButton)),
+        s && h('p', { className: 'muted small' }, 'Nothing is booked until you press Book and confirm.'));
     }
-  }) },
-  field('Syllabus or topics', h('textarea', {
-    className: 'session-prep-input',
+    matchResults.replaceChildren(...[answer, data.aiMessages && aiMessagesPanel(data.aiMessages)].filter(Boolean));
+  }
+
+  const canBook = state.user.role === 'student';
+  const matchChat = canBook && aiChatBox({
+    title: 'Find the right help',
+    subtitle: 'Describe what you are stuck on and when you are free. AI suggests one open tutor slot.',
+    greeting: 'Tell me what you are struggling with and when you are free, for example "I\'m falling behind on SQL joins and need someone free Thursday evenings." I will look through the open tutor slots and suggest the one that fits best. I never book anything for you.',
     name: 'text',
-    required: true,
-    maxLength: 5000,
-    placeholder: 'Paste your syllabus or topic list here',
-  })),
-  field('Session length', h('select', { name: 'session_minutes', required: true },
-    h('option', { value: '30' }, '30 minutes'),
-    h('option', { value: '60', selected: true }, '60 minutes'),
-    h('option', { value: '90' }, '90 minutes'))),
-  h('button', { className: 'btn', type: 'submit' }, 'Generate'));
+    maxLength: 500,
+    placeholder: 'What are you struggling with, and when are you free?',
+    onSend: async ({ text }) => {
+      matchResults.replaceChildren();
+      const response = await fetch('/api/session-prep/match', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ text }),
+      });
+      const data = await response.json().catch(() => ({}));
+      renderMatch(data);
+      if (!response.ok) throw new Error(data.error ?? 'Could not find a match. Please try again.');
+      return data.suggestion ? 'I found a session that fits. See my suggestion below.' : 'Nothing fits right now. See below for why.';
+    },
+  });
 
   view.replaceChildren(h('div', { className: 'session-prep-page' },
     h('div', { className: 'intro' },
       h('h1', {}, 'Session Prep'),
-      h('p', { className: 'muted' }, 'Turn your course topics into a focused study session.')),
-    h('section', { className: 'card' }, form),
-    h('div', { className: 'session-prep-results', 'aria-live': 'polite' }, results)));
+      h('p', { className: 'muted' }, 'Turn your course topics into a focused study session, or find a tutor who can help.')),
+    guideChat,
+    guideResults,
+    matchChat || (state.user.roles.includes('student')
+      && h('p', { className: 'muted' }, 'Switch to the student view to get matched with an open tutor slot.')),
+    matchResults));
 }
 
 // ---- Accounts ----

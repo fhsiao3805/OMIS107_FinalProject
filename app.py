@@ -121,9 +121,13 @@ def rows(cursor):
 # ---- Application ----
 
 
-def create_app(data_dir=None, clock=None, secure_cookies=None, database_url=None, attachment_storage=None):
+def create_app(data_dir=None, clock=None, secure_cookies=None, database_url=None, attachment_storage=None,
+               show_ai_messages=None):
     """Builds the app. The database comes from DATABASE_URL unless `database_url` is given, and
-    shared files go to the ATTACHMENTS_BUCKET bucket unless `attachment_storage` is given."""
+    shared files go to the ATTACHMENTS_BUCKET bucket unless `attachment_storage` is given.
+
+    `show_ai_messages` returns the exact messages sent to and from Claude with AI answers, for
+    debugging. It defaults to AI_DEBUG=1/0, or else to on locally and off on Cloud Run."""
     base = Path(data_dir or os.environ.get("DATA_DIR") or Path(__file__).parent / "data")
     db_url = database_url or database.database_url()
     storage = attachment_storage or attachments.storage_from_env()
@@ -132,6 +136,10 @@ def create_app(data_dir=None, clock=None, secure_cookies=None, database_url=None
 
     app = Flask(__name__)
     app.config["MAX_CONTENT_LENGTH"] = 32 * 1024
+    if show_ai_messages is None:
+        setting = os.environ.get("AI_DEBUG", "").strip()
+        show_ai_messages = setting == "1" if setting else not os.environ.get("K_SERVICE")  # K_SERVICE is set on Cloud Run
+    app.config["SHOW_AI_MESSAGES"] = show_ai_messages
     app.config["DATA_DIR"] = base
     app.config["DATABASE_URL"] = db_url
     app.config["CATALOG_STATE"] = {"crawling": False}
@@ -562,6 +570,68 @@ def create_app(data_dir=None, clock=None, secure_cookies=None, database_url=None
 
         result = run_limited_ai_request(g.user["id"], find_smart_matches)
         return jsonify(**result)
+
+    @app.post("/api/session-prep/match")
+    @student
+    def session_prep_match():
+        """Claude suggests the one open tutor slot that fits the student's description, or none.
+        Nothing is booked here: the page shows the suggestion with a Book button."""
+        raw_text = body().get("text")
+        if isinstance(raw_text, str) and len(raw_text) > 500:
+            raise HttpError(400, "Please keep your description to 500 characters or fewer.")
+        text = text_field(raw_text, "Description", 500)
+        db = get_db()
+        open_slots = rows(db.execute(
+            f"""SELECT s.id, s.starts_at AS "startsAt", s.ends_at AS "endsAt", s.location, s.tutor_note AS "tutorNote",
+                  u.name AS "tutorName", u.bio AS "tutorBio",
+                  json_agg(json_build_object('id', c.id, 'subject', c.subject, 'number', c.number, 'title', c.title)
+                           ORDER BY c.subject, c.number) AS courses
+                FROM tutor_slots s
+                JOIN users u ON u.id = s.tutor_id
+                JOIN tutor_courses tc ON tc.tutor_id = s.tutor_id
+                JOIN courses c ON c.id = tc.course_id AND c.active = 1
+                WHERE {OPEN_SLOT} AND s.tutor_id <> %(me)s
+                GROUP BY s.id, u.id ORDER BY s.starts_at LIMIT 100""",
+            {"now": now_iso(), "me": g.user["id"]},
+        ))
+        if not open_slots:
+            # Nothing to choose from, so Claude isn't asked and the hourly limit isn't used.
+            return jsonify(suggestion=None, reason="There are no open tutor slots right now. Try again later or join a study group.",
+                           aiMessages=None)
+
+        def slot_for_ai(slot):
+            start = datetime.fromisoformat(slot["startsAt"].replace("Z", "+00:00")).astimezone(CAMPUS_TIME)
+            end = datetime.fromisoformat(slot["endsAt"].replace("Z", "+00:00")).astimezone(CAMPUS_TIME)
+            clock = lambda t: t.strftime("%I:%M %p").lstrip("0")
+            return {
+                "id": slot["id"], "tutor": slot["tutorName"],
+                "courses": [f'{c["subject"]} {c["number"]} {c["title"]}' for c in slot["courses"]],
+                "day": start.strftime("%A"), "date": f'{start.strftime("%b")} {start.day}',
+                "time": f"{clock(start)}–{clock(end)}", "location": slot["location"], "tutor_note": slot["tutorNote"],
+            }
+
+        show_messages = app.config["SHOW_AI_MESSAGES"]
+        failed_exchange = None
+
+        def pick_slot(_connection):
+            nonlocal failed_exchange
+            try:
+                return ai_helper.pick_tutor_slot(text, [slot_for_ai(slot) for slot in open_slots], now().astimezone(CAMPUS_TIME))
+            except ai_helper.AIRequestError as err:
+                failed_exchange = err.exchange
+                raise
+
+        try:
+            pick = run_limited_ai_request(g.user["id"], pick_slot)
+        except HttpError as err:
+            if show_messages and failed_exchange:
+                log.info("Claude exchange for a failed match: %s", json.dumps(failed_exchange))
+                return jsonify(error=err.message, aiMessages=failed_exchange), err.status
+            raise
+        if show_messages:
+            log.info("Claude exchange for a match: %s", json.dumps(pick["exchange"]))
+        suggestion = next((slot for slot in open_slots if slot["id"] == pick["slot_id"]), None)
+        return jsonify(suggestion=suggestion, reason=pick["reason"], aiMessages=pick["exchange"] if show_messages else None)
 
     # ---- Tutors ----
 
