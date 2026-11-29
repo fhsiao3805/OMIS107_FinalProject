@@ -19,7 +19,7 @@ SCU Study Hub is a website that allows all students and tutors to communicate wi
   - A tutoring session has two files. The tutor's file stays with the time slot, and the student's file stays with the booking. Each person can add, replace or remove only their own file. The session's tutor and student can open both.
   - A student can't open the tutor's file until they book the slot. If they cancel, their own file is deleted, and the tutor's file stays for the next student.
   - A study group has one file. Only the student who created the group can add, replace or remove it, and every member can open it.
-- **Smart Match** (AI). A student describes what they need in plain language, and Claude suggests the best-fitting open tutor slot.
+- **Smart Match** (AI). A student describes what they need in plain language, and the app finds matching open tutor slots and study groups.
 - **Session Prep** (AI). Students and tutors paste course topics and get a study guide for a 30-, 60- or 90-minute session.
 - **Course and major data** is read by the server from the public [SCU Undergraduate Bulletin](https://www.scu.edu/bulletin/undergraduate/).
 
@@ -55,7 +55,8 @@ Signup requires an `@scu.edu` email address.
 
 **Student uses Smart Match**
 1. On *Smart Match*, describe the need and availability, for example "I need help with understanding what linear regression models do and need someone free Thursday evenings."
-2. The app suggests one open slot and explains why. Its **Book** button opens the normal booking form, so the student confirms the booking themselves.
+2. Below the chat box, the app lists matching open tutor slots and study groups. Slots and groups that fall in the student's free times come first, marked *Fits when you are free*.
+3. Each slot has a **Book** button that opens the normal booking form, and each group a **Join** button. Nothing is booked or joined until the student presses one and confirms.
 
 ## Architecture
 
@@ -185,7 +186,7 @@ Most bulletin sections don't state a subject code, so it's inferred from how eac
 
 ### Overview
 
-Smart Match lets logged-in students describe what they need, and Claude suggests the one open tutor slot from the app's database that fits best. Session Prep lets logged-in students and tutors paste course topics and request a study guide for a selected session length. Anthropic interprets or organizes the submitted text; the app's database, not the AI, supplies the tutor slots Smart Match chooses from. The AI can still misunderstand text, so check the details it returns.
+Smart Match lets logged-in students describe what they need, and the app finds matching open tutor slots and study groups. Session Prep lets logged-in students and tutors paste course topics and request a study guide for a selected session length. Anthropic interprets or organizes the submitted text; the app's database, not the AI, supplies the slots and groups Smart Match shows. The AI can still misunderstand text, so check the details it returns.
 
 ### Session Prep
 
@@ -193,22 +194,23 @@ Students and tutors can paste a syllabus excerpt or topic list and choose a 30-,
 
 ### Smart Match
 
-On the Smart Match page, students describe in plain language what they are struggling with and when they are free. Smart Match and the Session Prep study guide are both styled as AI chat boxes.
+On the Smart Match page, students describe in plain language what they are struggling with and when they are free. Smart Match and the Session Prep study guide are both styled as AI chat boxes. The Smart Match chat box opens with: "Tell me what you are struggling with and when you are free, I will look through the open tutor slots and suggest the one that fits best".
 
-1. The app loads up to 100 upcoming open tutor slots from PostgreSQL. Booked or cancelled slots, and the student's own slots, are left out. Each slot carries the tutor's name, the courses they teach, the time in Pacific Time, the location, and the tutor's message.
-2. The student's text and that list go to Claude in one request, with today's date. Claude must reply in a fixed JSON shape (structured outputs): the id of the one slot that fits best, or `null` when none fits, plus a short reason written to the student.
-3. The app (`POST /api/smart-match/suggest`) checks that the id is one of the slots it sent, then shows the reason and the suggested slot below the chat box.
-4. The suggestion's **Book** button opens the regular booking form. Nothing is ever booked automatically.
+`POST /api/smart-match/suggest` handles it in three steps:
 
-When there are no open slots, the app answers without calling Claude, and the request isn't counted toward the hourly limit.
+1. **Claude reads the request.** The student's text goes to Claude with today's date. Claude must reply in a fixed JSON shape (structured outputs): a one-sentence summary, any course codes the student named, 2–6 subject search terms (for "SQL joins": *SQL*, *database*, *relational database*, *query*), and the student's free times as weekday and 24-hour ranges ("Thursday evenings" becomes Thursday 17:00–22:00). The app checks every field and drops codes and times it can't read. Claude never sees the catalog, tutors or students.
+2. **The database finds the courses behind the request.** These are used only to find sessions and aren't shown to the student. Courses named by code come first. The rest are ranked by PostgreSQL full-text search over each course's code and title, which count most, and its bulletin description. The app keeps the five most relevant, plus up to three more from the next ten that have tutors or groups open.
+3. **The app finds the openings.** It loads open tutor slots from tutors who teach those courses (not booked, not cancelled, not the student's own) and upcoming study groups for them. Each one is marked as fitting the student's free times or not, by its start time in Pacific Time. Those that fit come first: up to 10 slots and 6 groups.
 
-**Seeing the messages sent to and from Claude:** with `AI_DEBUG=1`, the page shows a "Debug: messages sent to and from Claude" panel under each answer, and the server logs the same exchange. The panel shows the model and settings, the system prompt, the user message with the slot list, and Claude's raw reply, stop reason and token usage. It appears even when Claude's reply can't be used.
+The page shows what was searched for, then the matching open tutor slots and study groups. Each slot has a **Book** button that opens the regular booking form, and each group a **Join** button. Nothing is booked or joined automatically. When the text isn't about a subject, Claude says so and no sessions are shown.
+
+**Seeing the messages sent to and from Claude:** with `AI_DEBUG=1`, the page shows a "Debug: messages sent to and from Claude" panel under each answer, and the server logs the same exchange. The panel shows the model and settings, the system prompt, the user message, and Claude's raw reply, stop reason and token usage. It appears even when Claude's reply can't be used.
 
 ### Safety and cost controls
 
 - Smart Match input is limited to **500 characters**; Session Prep study guide input is limited to **5,000 characters**. All limits are enforced by the server.
 - Each logged-in user can make **10 AI requests per rolling hour**, shared by Smart Match and Session Prep. The count is stored in PostgreSQL in `ai_request_log`, under a per-user advisory lock, so it holds across Cloud Run instances. Calls that fail with an AI error are not counted, and the limit message includes when to try again.
-- AI requests have a **20-second timeout**. The Smart Match slot pick and the Session Prep study guide each have a **2,048-token** output limit.
+- AI requests have a **20-second timeout**. The Smart Match request reading and the Session Prep study guide each have a **2,048-token** output limit.
 - AI and user text is inserted into the page as text, not interpreted as HTML. Routes return friendly errors for AI failures and invalid requests.
 - Smart Match is restricted to logged-in students. The Session Prep study guide is restricted to logged-in students and tutors.
 
@@ -218,8 +220,9 @@ When there are no open slots, the app answers without calling Claude, and the re
 Session Prep: pasted topics + session length -> app.py auth/limits
               -> ai_helper.py requests and validates a guide -> guide shown in the page
 
-Smart Match: student text -> app.py auth/limits -> open slots from PostgreSQL
-             -> ai_helper.py asks Claude to pick one -> suggestion + Book button in the page
+Smart Match: student text -> app.py auth/limits -> ai_helper.py asks Claude for topics and free times
+             -> PostgreSQL full-text search for courses -> their open slots and study groups
+             -> results with Book and Join buttons in the page
 
 Successful requests from any flow -> PostgreSQL ai_request_log
 ```
@@ -237,9 +240,9 @@ On GitHub, the test job starts its own PostgreSQL database and points `TEST_DATA
 | File | Test functions | What it covers |
 | --- | --- | --- |
 | `tests/test_signup_sheet.py` | 22 | The booking rules: logged-out visitors and the tutor view can't book; the course must be one the tutor teaches; past, removed, already-booked and overlapping slots are refused; a student can cancel only their own booking; a cancelled slot can be booked again; a tutor removing a booked slot leaves it on the student's schedule as cancelled. Also `@scu.edu` signup and login rules. |
-| `tests/test_api.py` | 44 | Signup and login (duplicate emails, password hashes never returned, cookie flags, lockout after repeated guessing), switching between tutor and student views, role checks, course search and major filter, messages, study group lifecycle and capacity, **two students booking the same slot at once (one wins)**, **concurrent joins never exceed capacity**, overlaps, weekly repeats across daylight saving time, hostile input (HTML and SQL-like text stored as plain data), and the Smart Match and Session Prep routes, limits and shared hourly count. |
+| `tests/test_api.py` | 45 | Signup and login (duplicate emails, password hashes never returned, cookie flags, lockout after repeated guessing), switching between tutor and student views, role checks, course search and major filter, messages, study group lifecycle and capacity, **two students booking the same slot at once (one wins)**, **concurrent joins never exceed capacity**, overlaps, weekly repeats across daylight saving time, hostile input (HTML and SQL-like text stored as plain data), and the Smart Match and Session Prep routes: Smart Match finds sessions by course code and topic, returns no course list, offers only open slots and never the student's own, marks what fits their free times, and books nothing; limits and the shared hourly count. |
 | `tests/test_attachments.py` | 25 | Who can add, open, replace and remove each file; the tutor's file stays private until a booking; 5 MB limit (exactly 5 MB accepted); only real PDFs and images, whatever the file name; file names cleaned; files deleted on cancel or removal; storage failures. |
-| `tests/test_ai_helper.py` | 9 | Requests to Claude and checks on its replies: made-up slot ids rejected, "no match" accepted, bad JSON and wrong agenda totals rejected, timeouts and token limits, friendly errors. |
+| `tests/test_ai_helper.py` | 8 | Requests to Claude and checks on its replies: Smart Match course codes, search terms and free times cleaned and unreadable ones dropped, bad JSON and wrong agenda totals rejected, timeouts and token limits, friendly errors. |
 | `tests/test_polite_fetcher.py` | 10 | Crawler politeness: robots.txt read first and rules applied (redirects included), request spacing even under concurrency, minimum interval, `Crawl-delay`, stopping on 429/503, conditional requests. |
 | `tests/test_parse.py` | 10 | Bulletin parsing: course heading formats, subject inference, cross-listed courses, linking majors to courses. |
 
@@ -281,7 +284,8 @@ A review of the code and the deployed configuration found the following.
 - Only the undergraduate bulletin is covered. Graduate bulletins are published separately.
 - On Cloud Run the course catalog isn't refreshed automatically; someone has to run `flask crawl`.
 - There are no email notifications. Students and tutors see changes on their schedule pages.
-- Smart Match sends Claude at most the next 100 open tutor slots, so a slot further out is never suggested.
+- Smart Match finds sessions through the courses whose titles and bulletin descriptions use the request's words. A topic the bulletin doesn't mention, or describes in other words, may not match; naming the course code always works.
+- Smart Match reads free times as weekdays and times of day. Specific dates ("December 5") and words like "next week" aren't used to filter.
 - Session Prep accepts pasted text only; there is no PDF upload or syllabus import for the AI features.
 - Prompts ask the AI not to invent information, and the app validates response formats, but these checks can't guarantee that the AI's interpretation or study suggestions are correct.
 - All writes take turns on one database lock. That's simple and safe at a single campus's scale, but would slow down under much heavier traffic.
@@ -296,7 +300,7 @@ Based on the project's git history.
 - Moved the database to Neon PostgreSQL and wrote the test suite, including the booking rules tests.
 - Set up GitHub Actions to run the tests and deploy automatically to Google Cloud Run, and started the app on Cloud Run with gunicorn.
 - Added shared files with Cloud Storage, messages between students and tutors, a message box for every student and tutor, and changes to the tutor's My schedule page.
-- Revised the AI features: reworked Smart Match so Claude picks a real open slot from the database, and added the debug panel showing the messages sent to and from Claude.
+- Revised the AI features: rebuilt Smart Match so one description finds matching open tutor slots and study groups from the database, with Book and Join buttons, and added the debug panel showing the messages sent to and from Claude.
 
 **RidhanyaS**
 - Made the login and signup page the landing page, with `/home` as the main page.
