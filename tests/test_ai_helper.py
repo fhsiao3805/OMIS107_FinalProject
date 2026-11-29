@@ -1,6 +1,6 @@
 from unittest.mock import patch
 
-from ai_helper import parse_student_request
+from ai_helper import find_matches, parse_student_request
 
 
 def test_parse_student_request_returns_valid_details():
@@ -42,3 +42,121 @@ def test_parse_student_request_returns_defaults_for_invalid_fields():
             "time_of_day": None,
             "wants": "either",
         }
+
+
+class FakeResult:
+    def __init__(self, rows):
+        self.rows = rows
+
+    def fetchall(self):
+        return self.rows
+
+
+class FakeConnection:
+    def __init__(self, tutor_rows=(), group_rows=()):
+        self.tutor_rows = tutor_rows
+        self.group_rows = group_rows
+        self.queries = []
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_args):
+        return False
+
+    def execute(self, query, params):
+        self.queries.append((query, params))
+        rows = self.group_rows if "FROM study_groups" in query else self.tutor_rows
+        return FakeResult(rows)
+
+
+def test_find_matches_returns_matching_open_tutor_slot():
+    connection = FakeConnection(
+        tutor_rows=[
+            {
+                "starts_at": "2099-01-02T02:00:00Z",
+                "ends_at": "2099-01-02T03:00:00Z",
+                "match_name": "Avery Tutor",
+                "subject": "CSCI",
+                "number": "10",
+                "title": "Introduction to Computer Science",
+            }
+        ]
+    )
+    with (
+        patch("ai_helper.database.database_url", return_value="database-url"),
+        patch("ai_helper.database.connect", return_value=connection),
+    ):
+        matches = find_matches(
+            {
+                "course_hint": "csci 10",
+                "days": ["Thursday"],
+                "time_of_day": "evening",
+                "wants": "tutor",
+            }
+        )
+
+    assert matches == [
+        {
+            "type": "tutor",
+            "name": "Avery Tutor",
+            "course": "CSCI 10: Introduction to Computer Science",
+            "day": "Thursday",
+            "time": "6:00 PM–7:00 PM",
+        }
+    ]
+    query, params = connection.queries[0]
+    assert "s.cancelled_at IS NULL" in query
+    assert "NOT EXISTS (SELECT 1 FROM bookings" in query
+    assert params[1:] == ("%csci 10%",) * 4
+
+
+def test_find_matches_uses_study_group_topic_and_skips_other_days():
+    connection = FakeConnection(
+        group_rows=[
+            {
+                "starts_at": "2099-01-02T02:00:00Z",
+                "ends_at": "2099-01-02T03:00:00Z",
+                "match_name": "Midterm review",
+                "creator_name": "Jordan Student",
+                "subject": "FNCE",
+                "number": "121",
+                "title": "Corporate Finance",
+            },
+            {
+                "starts_at": "2099-01-03T02:00:00Z",
+                "ends_at": "2099-01-03T03:00:00Z",
+                "match_name": "Friday review",
+                "creator_name": "Casey Student",
+                "subject": "FNCE",
+                "number": "121",
+                "title": "Corporate Finance",
+            },
+        ]
+    )
+    with (
+        patch("ai_helper.database.database_url", return_value="database-url"),
+        patch("ai_helper.database.connect", return_value=connection),
+    ):
+        matches = find_matches(
+            {
+                "course_hint": None,
+                "days": ["Thursday"],
+                "time_of_day": "evening",
+                "wants": "study_group",
+            }
+        )
+
+    assert matches == [
+        {
+            "type": "study_group",
+            "name": "Midterm review",
+            "course": "FNCE 121: Corporate Finance",
+            "day": "Thursday",
+            "time": "6:00 PM–7:00 PM",
+            "created_by": "Jordan Student",
+        }
+    ]
+    assert len(connection.queries) == 1
+    assert "FROM study_groups" in connection.queries[0][0]
+    assert "m.group_id = g.id) < g.capacity" in connection.queries[0][0]
