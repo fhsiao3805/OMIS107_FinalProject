@@ -643,3 +643,84 @@ def test_failed_session_prep_does_not_count_against_hourly_limit(app, monkeypatc
     assert "took too long" in response.json["error"]
     with database.connect(app.config["DATABASE_URL"]) as db:
         assert db.execute("SELECT COUNT(*) FROM ai_request_log").fetchone()[0] == 0
+
+
+EXCHANGE = {"request": {"model": "m", "system": "s", "messages": [{"role": "user", "content": "u"}]},
+            "response": {"text": '{"slot_id": null, "reason": "r"}', "stop_reason": "end_turn"}}
+
+
+def ai_counted(app):
+    with database.connect(app.config["DATABASE_URL"]) as db:
+        return db.execute("SELECT COUNT(*) FROM ai_request_log").fetchone()[0]
+
+
+def test_session_prep_match_suggests_an_open_slot_without_booking(app, monkeypatch):
+    tutor, slot_id = tutor_with_slot(app, 24)
+    tutor.put(f"/tutor/slots/{slot_id}/note", {"tutorNote": "SQL joins"})
+    booked = tutor.post("/tutor/slots", {**span(48), "location": "Library"}).json["ids"][0]
+    User(app, "student").post(f"/slots/{booked}/book", {"courseId": 1})
+    seen = {}
+
+    def pick(text, slots, today):
+        seen.update(text=text, slots=slots, today=today)
+        return {"slot_id": slot_id, "reason": "Pat teaches CSCI 10.", "exchange": EXCHANGE}
+
+    monkeypatch.setattr("app.ai_helper.pick_tutor_slot", pick)
+    assert app.test_client().post("/api/session-prep/match", json={"text": "help"}).status_code == 401
+    assert tutor.post("/session-prep/match", {"text": "help"}).status_code == 403
+
+    student = User(app, "student")
+    assert student.post("/session-prep/match", {"text": "x" * 501}).status_code == 400
+    res = student.post("/session-prep/match", {"text": "  recursion on Wednesday  "})
+    assert res.status_code == 200
+    assert seen["text"] == "recursion on Wednesday"
+    assert [s["id"] for s in seen["slots"]] == [slot_id]  # booked slots aren't offered
+    offered = seen["slots"][0]
+    assert offered["courses"] == ["CSCI 10 Intro to Computer Science"] and offered["tutor_note"] == "SQL joins"
+    assert offered["day"] == "Wednesday" and offered["time"] == "12:00 PM–1:00 PM"  # 20:00 UTC + 24h, Pacific Time
+    assert str(seen["today"].tzinfo) == "America/Los_Angeles"
+
+    body = res.json
+    assert body["suggestion"]["id"] == slot_id
+    assert body["suggestion"]["courses"] == [{"id": 1, "subject": "CSCI", "number": "10", "title": "Intro to Computer Science"}]
+    assert body["reason"] == "Pat teaches CSCI 10."
+    assert body["aiMessages"] == EXCHANGE
+    assert ai_counted(app) == 1
+    assert student.get("/me/schedule").json["bookings"] == []  # nothing is booked automatically
+
+
+def test_session_prep_match_with_no_pick_or_no_slots(app, monkeypatch):
+    calls = []
+    monkeypatch.setattr("app.ai_helper.pick_tutor_slot", lambda *a: calls.append(a) or {"slot_id": None, "reason": "Nothing fits.", "exchange": EXCHANGE})
+    student = User(app, "student")
+
+    res = student.post("/session-prep/match", {"text": "SQL"})
+    assert res.json["suggestion"] is None and "no open tutor slots" in res.json["reason"]
+    assert calls == [] and ai_counted(app) == 0  # Claude isn't asked when there's nothing to pick
+
+    tutor_with_slot(app, 24)
+    res = student.post("/session-prep/match", {"text": "SQL"})
+    assert res.json["suggestion"] is None and res.json["reason"] == "Nothing fits."
+
+
+def test_session_prep_match_failure_shows_messages_and_is_not_counted(app, monkeypatch):
+    tutor_with_slot(app, 24)
+
+    def fail(*_args):
+        raise ai_helper.AIRequestError("The AI's answer couldn't be read. Please try again.", EXCHANGE)
+
+    monkeypatch.setattr("app.ai_helper.pick_tutor_slot", fail)
+    res = User(app, "student").post("/session-prep/match", {"text": "SQL"})
+    assert res.status_code == 503
+    assert res.json == {"error": "The AI's answer couldn't be read. Please try again.", "aiMessages": EXCHANGE}
+    assert ai_counted(app) == 0
+
+
+def test_session_prep_match_hides_messages_when_debug_is_off(tmp_path, database_url, monkeypatch):
+    quiet = create_app(data_dir=tmp_path, clock=lambda: NOW, database_url=database_url, show_ai_messages=False)
+    db = database.connect(database_url)
+    db.execute("INSERT INTO courses (id, subject, number, title, department, school, source_url) VALUES (1, 'CSCI', '10', 'Intro', 'MCS', 'CAS', 'https://x/')")
+    db.close()
+    tutor_with_slot(quiet, 24)
+    monkeypatch.setattr("app.ai_helper.pick_tutor_slot", lambda *a: {"slot_id": None, "reason": "r", "exchange": EXCHANGE})
+    assert User(quiet, "student").post("/session-prep/match", {"text": "SQL"}).json["aiMessages"] is None
