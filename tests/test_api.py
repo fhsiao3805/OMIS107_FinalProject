@@ -535,7 +535,7 @@ def test_failed_smart_match_does_not_count_against_hourly_limit(app, monkeypatch
         assert db.execute("SELECT COUNT(*) FROM ai_request_log").fetchone()[0] == 0
 
 
-def test_smart_match_limits_successful_requests_per_hour(app, monkeypatch):
+def test_smart_match_and_session_prep_share_hourly_limit(app, monkeypatch):
     parsed = {"course_hint": None, "topic": None, "days": [], "time_of_day": None, "wants": "either"}
     calls = 0
 
@@ -556,3 +556,90 @@ def test_smart_match_limits_successful_requests_per_hour(app, monkeypatch):
     assert "try again after" in limited.json["error"]
     assert "Pacific Time" in limited.json["error"]
     assert calls == 10
+
+    def should_not_generate(*_args, **_kwargs):
+        pytest.fail("A request over the shared limit must not call the AI.")
+
+    monkeypatch.setattr("app.ai_helper.generate_study_guide", should_not_generate)
+    prep_limited = student.http.post(
+        "/session-prep",
+        json={"text": "Review SQL joins", "session_minutes": 30},
+    )
+    assert prep_limited.status_code == 429
+    assert prep_limited.json["error"] == limited.json["error"]
+
+
+def test_session_prep_page_requires_a_logged_in_user(app):
+    anonymous = app.test_client()
+    response = anonymous.get("/session-prep")
+    assert response.status_code == 302
+    assert response.headers["Location"].endswith("/#/login")
+
+    for role in ("student", "tutor"):
+        user = User(app, role)
+        page = user.http.get("/session-prep")
+        assert page.status_code == 200
+        assert b"/static/app.js" in page.data
+
+
+def test_session_prep_post_returns_guide_and_uses_shared_limit(app, monkeypatch):
+    guide = {
+        "summary": "Review SQL joins and practice using them.",
+        "key_concepts": ["INNER JOIN", "LEFT JOIN", "Join conditions"],
+        "agenda": [{"minutes": 30, "activity": "Practice joins"}],
+        "practice_questions": ["Question one?", "Question two?", "Question three?"],
+    }
+    calls = {}
+
+    def generate(topics_text, session_minutes, **kwargs):
+        calls["topics_text"] = topics_text
+        calls["session_minutes"] = session_minutes
+        calls["kwargs"] = kwargs
+        return guide
+
+    monkeypatch.setattr("app.ai_helper.generate_study_guide", generate)
+    student = User(app, "student")
+    response = student.http.post(
+        "/session-prep",
+        json={"text": "SQL joins", "session_minutes": "30"},
+    )
+
+    assert response.status_code == 200
+    assert response.json == {"guide": guide}
+    assert calls == {
+        "topics_text": "SQL joins",
+        "session_minutes": 30,
+        "kwargs": {"raise_on_error": True},
+    }
+
+
+def test_session_prep_enforces_5000_character_limit(app, monkeypatch):
+    monkeypatch.setattr(
+        "app.ai_helper.generate_study_guide",
+        lambda *_args, **_kwargs: pytest.fail("Oversized text must be rejected before the AI call."),
+    )
+    student = User(app, "tutor")
+    response = student.http.post(
+        "/session-prep",
+        json={"text": "x" * 5001, "session_minutes": 60},
+    )
+
+    assert response.status_code == 400
+    assert "5,000 characters or fewer" in response.json["error"]
+
+
+def test_failed_session_prep_does_not_count_against_hourly_limit(app, monkeypatch):
+    def fail_generation(*_args, **_kwargs):
+        raise ai_helper.AIRequestError("The AI service took too long to respond. Please try again.")
+
+    monkeypatch.setattr("app.ai_helper.generate_study_guide", fail_generation)
+    tutor = User(app, "tutor")
+    response = tutor.http.post(
+        "/session-prep",
+        json={"text": "Review SQL joins", "session_minutes": 30},
+    )
+
+    assert response.status_code == 503
+    assert "took too long" in response.json["error"]
+    with database.connect(app.config["DATABASE_URL"]) as db:
+        assert db.execute("SELECT COUNT(*) FROM ai_request_log").fetchone()[0] == 0

@@ -16,7 +16,7 @@ from zoneinfo import ZoneInfo
 
 import click
 import psycopg
-from flask import Flask, g, jsonify, render_template, request, send_file
+from flask import Flask, g, jsonify, redirect, render_template, request, send_file
 from werkzeug.exceptions import HTTPException, RequestEntityTooLarge
 
 import ai_helper
@@ -152,6 +152,55 @@ def create_app(data_dir=None, clock=None, secure_cookies=None, database_url=None
         data = request.get_json(silent=True)
         return data if isinstance(data, dict) else {}
 
+    def run_limited_ai_request(user_id, build_result):
+        """Run one successful AI action under the shared per-user hourly limit."""
+        connection = get_db()
+        result = None
+        limit_message = None
+        with connection.transaction():
+            # A PostgreSQL advisory lock keeps concurrent requests on Cloud Run in sync.
+            connection.execute(
+                "SELECT pg_advisory_xact_lock(%s, %s)",
+                (AI_RATE_LIMIT_LOCK, user_id),
+            )
+            current_time = now().timestamp()
+            window_start = current_time - AI_REQUEST_WINDOW_SECONDS
+            connection.execute(
+                "DELETE FROM ai_request_log WHERE requested_at <= %s",
+                (window_start,),
+            )
+            recent_requests = connection.execute(
+                """SELECT requested_at FROM ai_request_log
+                   WHERE user_id = %s AND requested_at > %s
+                   ORDER BY requested_at LIMIT %s""",
+                (user_id, window_start, AI_REQUESTS_PER_HOUR),
+            ).fetchall()
+            if len(recent_requests) >= AI_REQUESTS_PER_HOUR:
+                retry_time = datetime.fromtimestamp(
+                    recent_requests[0]["requested_at"] + AI_REQUEST_WINDOW_SECONDS,
+                    timezone.utc,
+                ).astimezone(CAMPUS_TIME)
+                retry_label = (
+                    f"{retry_time.strftime('%b')} {retry_time.day} at "
+                    f"{retry_time.strftime('%I:%M %p').lstrip('0')} Pacific Time"
+                )
+                limit_message = (
+                    f"You've reached the limit of {AI_REQUESTS_PER_HOUR} AI requests per hour. "
+                    f"Please try again after {retry_label}."
+                )
+            else:
+                try:
+                    result = build_result(connection)
+                except ai_helper.AIRequestError as err:
+                    raise HttpError(503, str(err)) from err
+                connection.execute(
+                    "INSERT INTO ai_request_log (user_id, requested_at) VALUES (%s, %s)",
+                    (user_id, current_time),
+                )
+        if limit_message:
+            raise HttpError(429, limit_message)
+        return result
+
     @app.teardown_appcontext
     def close_db(_error):
         connection = g.pop("db", None)
@@ -172,7 +221,7 @@ def create_app(data_dir=None, clock=None, secure_cookies=None, database_url=None
         )
         response.headers["X-Content-Type-Options"] = "nosniff"
         response.headers["Referrer-Policy"] = "same-origin"
-        if request.path.startswith("/api"):
+        if request.path.startswith("/api") or request.path == "/session-prep":
             response.headers["Cache-Control"] = "no-store"
         return response
 
@@ -271,6 +320,42 @@ def create_app(data_dir=None, clock=None, secure_cookies=None, database_url=None
     @app.get("/home")
     def index():
         return render_template("index.html")
+
+    @app.route("/session-prep", methods=["GET", "POST"])
+    def session_prep():
+        user = auth.user_for_token(
+            get_db(),
+            request.cookies.get(auth.SESSION_COOKIE),
+            now().timestamp(),
+        )
+        if user is None:
+            if request.method == "GET":
+                return redirect("/#/login")
+            return jsonify(error="Please log in first."), 401
+        if user["role"] not in ("student", "tutor"):
+            return jsonify(error="Only students and tutors can use Session Prep."), 403
+
+        if request.method == "GET":
+            return render_template("index.html")
+
+        data = body() if request.is_json else request.form
+        raw_text = data.get("text")
+        if isinstance(raw_text, str) and len(raw_text) > 5000:
+            raise HttpError(400, "Please keep the pasted text to 5,000 characters or fewer.")
+        topics_text = text_field(raw_text, "Pasted text", 5000)
+        session_minutes = parse_int(data.get("session_minutes"))
+        if session_minutes not in (30, 60, 90):
+            raise HttpError(400, "Choose a session length of 30, 60, or 90 minutes.")
+
+        guide = run_limited_ai_request(
+            user["id"],
+            lambda _connection: ai_helper.generate_study_guide(
+                topics_text,
+                session_minutes,
+                raise_on_error=True,
+            ),
+        )
+        return jsonify(guide=guide)
 
     # ---- Accounts ----
 
@@ -467,52 +552,16 @@ def create_app(data_dir=None, clock=None, secure_cookies=None, database_url=None
             raise HttpError(400, "Please keep your description to 500 characters or fewer.")
         text = text_field(raw_text, "Description", 500)
 
-        connection = get_db()
-        user_id = g.user["id"]
-        current_time = now().timestamp()
-        with connection.transaction():
-            # This per-user database lock keeps simultaneous requests within the same hourly limit.
-            connection.execute(
-                "SELECT pg_advisory_xact_lock(%s, %s)",
-                (AI_RATE_LIMIT_LOCK, user_id),
-            )
-            window_start = current_time - AI_REQUEST_WINDOW_SECONDS
-            connection.execute(
-                "DELETE FROM ai_request_log WHERE requested_at <= %s",
-                (window_start,),
-            )
-            recent_requests = connection.execute(
-                """SELECT requested_at FROM ai_request_log
-                   WHERE user_id = %s AND requested_at > %s
-                   ORDER BY requested_at LIMIT %s""",
-                (user_id, window_start, AI_REQUESTS_PER_HOUR),
-            ).fetchall()
-            if len(recent_requests) >= AI_REQUESTS_PER_HOUR:
-                retry_time = datetime.fromtimestamp(
-                    recent_requests[0]["requested_at"] + AI_REQUEST_WINDOW_SECONDS,
-                    timezone.utc,
-                ).astimezone(CAMPUS_TIME)
-                retry_label = (
-                    f"{retry_time.strftime('%b')} {retry_time.day} at "
-                    f"{retry_time.strftime('%I:%M %p').lstrip('0')} Pacific Time"
-                )
-                raise HttpError(
-                    429,
-                    f"You've reached the limit of {AI_REQUESTS_PER_HOUR} Smart Match requests per hour. "
-                    f"Please try again after {retry_label}.",
-                )
-
+        def find_smart_matches(connection):
             try:
                 parsed_request = ai_helper.parse_student_request(text, raise_on_error=True)
             except ai_helper.AIRequestError as err:
                 raise HttpError(503, str(err)) from err
-
             matches = ai_helper.find_matches(parsed_request, connection)
-            connection.execute(
-                "INSERT INTO ai_request_log (user_id, requested_at) VALUES (%s, %s)",
-                (user_id, current_time),
-            )
-        return jsonify(parsedRequest=parsed_request, matches=matches)
+            return {"parsedRequest": parsed_request, "matches": matches}
+
+        result = run_limited_ai_request(g.user["id"], find_smart_matches)
+        return jsonify(**result)
 
     # ---- Tutors ----
 
