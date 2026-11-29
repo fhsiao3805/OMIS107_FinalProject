@@ -85,6 +85,76 @@ Most bulletin sections don't state a subject code, so it's inferred from how eac
 | `DATA_DIR` | `./data` | Bulletin page cache and crawl lock |
 | `SECURE_COOKIES` | off | `1` marks session cookies `Secure` (requires HTTPS) |
 
+## AI Features
+
+### Overview
+
+Smart Match lets logged-in students describe what they need and finds matching tutor availability or study groups from the app's database. Session Prep lets logged-in students and tutors paste course topics and request a study guide for a selected session length. Anthropic interprets or organizes the submitted text; the app's database, not the AI, supplies Smart Match results. The AI can still misunderstand text, so check the details it returns.
+
+### Smart Match
+
+1. A student describes the course or topic they need help with and when they are available.
+2. The AI extracts structured details: a course hint, topic, weekdays, time of day, and whether they want a tutor, a study group, or either.
+3. The app searches its PostgreSQL database for real, upcoming, open tutor slots and study groups that have space. It filters by the requested course, day, time, and type.
+4. The page shows what the AI understood alongside the database results, or a no-matches message.
+
+The AI only interprets the request; it does not select or invent tutors or groups. Tutor names, group details, courses, and times come from matching database records. Course hints are matched partially and without case sensitivity against course codes and titles; course descriptions and the extracted topic are not used as filters. Days and time-of-day are checked using Pacific Time.
+
+### Session Prep
+
+Students and tutors can paste a syllabus excerpt or topic list and choose a 30-, 60-, or 90-minute session. The AI is asked to use only those topics and return a summary, 3–5 key concepts, a timed agenda, and 3 practice questions. The app checks the response structure and that agenda minutes add up to the selected session length. The requested 2–3 sentence summary is checked for non-empty text, but its sentence count is not enforced.
+
+### Safety and cost controls
+
+- Smart Match input is limited to **500 characters**; Session Prep input is limited to **5,000 characters**. Both limits are enforced by the server.
+- Each logged-in user can make **10 AI requests per rolling hour**, shared by Smart Match and Session Prep. The count is stored in PostgreSQL in `ai_request_log`; a database lock keeps concurrent Cloud Run instances coordinated. Calls that fail with an AI error are not counted, and the limit message includes when to try again.
+- AI requests have a **20-second timeout**. Smart Match parsing has a **256-token** output limit; Session Prep has a **2,048-token** limit.
+- AI and user text is inserted into the page as text, not interpreted as HTML. Routes return friendly errors for AI failures and invalid requests.
+- Smart Match is restricted to logged-in students. Session Prep is restricted to logged-in students and tutors.
+- `db.py` defines `ai_request_log` alongside the other tables. The app creates missing tables at startup when it can connect to the database.
+
+### Architecture and request flow
+
+| File | Responsibility |
+| --- | --- |
+| `ai_helper.py` | Calls Anthropic, parses Smart Match requests, validates study guides, and runs `find_matches` against the database. The project does not have a separate `matching.py` file. |
+| `app.py` | Provides the Smart Match and Session Prep routes, authentication and role checks, input limits, and shared hourly rate limiting. |
+| `auth.py` | Provides the login sessions and role information used by the routes. |
+| `db.py` | Connects to PostgreSQL with psycopg, defines the schema including `ai_request_log`, and creates missing tables at startup. |
+| `templates/index.html` | Supplies the shared page shell. |
+| `static/app.js` and `static/styles.css` | Render the AI pages, results, and navigation, and apply the site's styling. |
+
+```text
+Smart Match: student text -> app.py auth/limits -> ai_helper.py parses request
+             -> ai_helper.py searches PostgreSQL -> matches shown in the page
+
+Session Prep: pasted topics + session length -> app.py auth/limits
+              -> ai_helper.py requests and validates a guide -> guide shown in the page
+
+Successful requests from either flow -> PostgreSQL ai_request_log
+```
+
+### Local setup
+
+**`DATABASE_URL` is required to run the app; AI features also require `ANTHROPIC_API_KEY`.** For local use, create a `.env` file in the project root and set those variables there; `python-dotenv` loads it. `.env` is listed in `.gitignore`, so do not commit it. Never put real keys, passwords, or connection strings in the README or source control.
+
+### Tests
+
+Run the suite with `python -m pytest tests`. Tests that use the database need `TEST_DATABASE_URL` pointing to a separate test PostgreSQL database; the test setup empties its tables before each test. Those database-backed tests are skipped when `TEST_DATABASE_URL` is not set. The AI helper tests mock the Anthropic calls, so they do not need a real API key. GitHub Actions runs the suite against a temporary PostgreSQL service.
+
+### Deployment and privacy
+
+The GitHub workflow deploys the app to Cloud Run after tests pass on a push to `main`. It uses the GitHub Actions secret `GCP_CREDENTIALS` to authenticate the deployment. The code expects the runtime `ANTHROPIC_API_KEY` environment variable. The workflow does not show that variable being bound from Google Secret Manager, so the deployed service's Secret Manager configuration needs to be checked separately. The project documentation refers to Neon PostgreSQL; the app itself uses psycopg and connects to the PostgreSQL server named by `DATABASE_URL`, so the code alone cannot confirm which provider a deployed URL uses.
+
+Text submitted to Smart Match or Session Prep is sent to the Anthropic API. Users should not include personal or sensitive information in that text.
+
+### Known AI limitations and possible next steps
+
+- Smart Match currently searches by course code and title, not course descriptions. Although the AI extracts a topic, matching does not currently filter on it.
+- Session Prep accepts pasted text only; there is no PDF upload or syllabus import for these AI features.
+- Prompts ask the AI not to invent information, and the app validates response formats, but these checks cannot guarantee that the AI's interpretation or study suggestions are correct.
+- A future improvement could add topic-aware matching or document text extraction, while still using the database as the source of actual tutor and group listings.
+
 ## Known limits
 
 - Signup requires an `@scu.edu` address, but no confirmation email is sent, so ownership of the address isn't verified.
