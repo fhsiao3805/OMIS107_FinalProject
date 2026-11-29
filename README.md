@@ -89,30 +89,19 @@ Most bulletin sections don't state a subject code, so it's inferred from how eac
 
 ### Overview
 
-Smart Match lets logged-in students describe what they need and finds matching tutor availability or study groups from the app's database. Session Prep lets logged-in students and tutors paste course topics and request a study guide for a selected session length. Anthropic interprets or organizes the submitted text; the app's database, not the AI, supplies Smart Match results. The AI can still misunderstand text, so check the details it returns.
-
-### Smart Match
-
-1. A student describes the course or topic they need help with and when they are available.
-2. The AI extracts structured details: a course hint, topic, weekdays, time of day, and whether they want a tutor, a study group, or either.
-3. The app searches its PostgreSQL database for real, upcoming, open tutor slots and study groups that have space. It filters by the requested course, day, time, and type.
-4. The page shows what the AI understood alongside the database results, or a no-matches message.
-
-The AI only interprets the request; it does not select or invent tutors or groups. Tutor names, group details, courses, and times come from matching database records. Course hints are matched partially and without case sensitivity against course codes and titles; course descriptions and the extracted topic are not used as filters. Days and time-of-day are checked using Pacific Time.
+Smart Match lets logged-in students describe what they need, and Claude suggests the one open tutor slot from the app's database that fits best. Session Prep lets logged-in students and tutors paste course topics and request a study guide for a selected session length. Anthropic interprets or organizes the submitted text; the app's database, not the AI, supplies the tutor slots Smart Match chooses from. The AI can still misunderstand text, so check the details it returns.
 
 ### Session Prep
 
 Students and tutors can paste a syllabus excerpt or topic list and choose a 30-, 60-, or 90-minute session. The AI is asked to use only those topics and return a summary, 3–5 key concepts, a timed agenda, and 3 practice questions. The app checks the response structure and that agenda minutes add up to the selected session length. The requested 2–3 sentence summary is checked for non-empty text, but its sentence count is not enforced.
 
-Both Session Prep tools are styled as AI chat boxes.
+### Smart Match
 
-### Find the right help (Session Prep)
-
-Below the study guide, students can describe in plain language what they are struggling with and when they are free, for example "I'm falling behind on SQL joins and need someone free Thursday evenings."
+On the Smart Match page, students describe in plain language what they are struggling with and when they are free, for example "I'm falling behind on SQL joins and need someone free Thursday evenings." Smart Match and the Session Prep study guide are both styled as AI chat boxes.
 
 1. The app loads up to 100 upcoming open tutor slots from PostgreSQL. Booked or cancelled slots, and the student's own slots, are left out. Each slot carries the tutor's name, the courses they teach, the time in Pacific Time, the location, and the tutor's message.
 2. The student's text and that list go to Claude in one request, with today's date. Claude must reply in a fixed JSON shape (structured outputs): the id of the one slot that fits best, or `null` when none fits, plus a short reason written to the student.
-3. The app checks that the id is one of the slots it sent, then shows the reason and the suggested slot below the chat box.
+3. The app (`POST /api/smart-match/suggest`) checks that the id is one of the slots it sent, then shows the reason and the suggested slot below the chat box.
 4. The suggestion's **Book** button opens the regular booking form. Nothing is ever booked automatically.
 
 When there are no open slots, the app answers without calling Claude, and the request isn't counted toward the hourly limit.
@@ -121,18 +110,18 @@ When there are no open slots, the app answers without calling Claude, and the re
 
 ### Safety and cost controls
 
-- Smart Match and Find the right help input is limited to **500 characters**; Session Prep study guide input is limited to **5,000 characters**. All limits are enforced by the server.
-- Each logged-in user can make **10 AI requests per rolling hour**, shared by Smart Match and both Session Prep tools. The count is stored in PostgreSQL in `ai_request_log`; a database lock keeps concurrent Cloud Run instances coordinated. Calls that fail with an AI error are not counted, and the limit message includes when to try again.
-- AI requests have a **20-second timeout**. Smart Match parsing has a **256-token** output limit; the Session Prep study guide and slot pick each have a **2,048-token** limit.
+- Smart Match input is limited to **500 characters**; Session Prep study guide input is limited to **5,000 characters**. All limits are enforced by the server.
+- Each logged-in user can make **10 AI requests per rolling hour**, shared by Smart Match and Session Prep. The count is stored in PostgreSQL in `ai_request_log`; a database lock keeps concurrent Cloud Run instances coordinated. Calls that fail with an AI error are not counted, and the limit message includes when to try again.
+- AI requests have a **20-second timeout**. The Smart Match slot pick and the Session Prep study guide each have a **2,048-token** output limit.
 - AI and user text is inserted into the page as text, not interpreted as HTML. Routes return friendly errors for AI failures and invalid requests.
-- Smart Match and Find the right help are restricted to logged-in students. The Session Prep study guide is restricted to logged-in students and tutors.
+- Smart Match is restricted to logged-in students. The Session Prep study guide is restricted to logged-in students and tutors.
 - `db.py` defines `ai_request_log` alongside the other tables. The app creates missing tables at startup when it can connect to the database.
 
 ### Architecture and request flow
 
 | File | Responsibility |
 | --- | --- |
-| `ai_helper.py` | Calls Anthropic, parses Smart Match requests, validates study guides, and runs `find_matches` against the database. The project does not have a separate `matching.py` file. |
+| `ai_helper.py` | Calls Anthropic, asks Claude to pick a Smart Match tutor slot and checks its answer, and validates study guides. |
 | `app.py` | Provides the Smart Match and Session Prep routes, authentication and role checks, input limits, and shared hourly rate limiting. |
 | `auth.py` | Provides the login sessions and role information used by the routes. |
 | `db.py` | Connects to PostgreSQL with psycopg, defines the schema including `ai_request_log`, and creates missing tables at startup. |
@@ -140,16 +129,13 @@ When there are no open slots, the app answers without calling Claude, and the re
 | `static/app.js` and `static/styles.css` | Render the AI pages, results, and navigation, and apply the site's styling. |
 
 ```text
-Smart Match: student text -> app.py auth/limits -> ai_helper.py parses request
-             -> ai_helper.py searches PostgreSQL -> matches shown in the page
-
 Session Prep: pasted topics + session length -> app.py auth/limits
               -> ai_helper.py requests and validates a guide -> guide shown in the page
 
-Find the right help: student text -> app.py auth/limits -> open slots from PostgreSQL
-                     -> ai_helper.py asks Claude to pick one -> suggestion + Book button in the page
+Smart Match: student text -> app.py auth/limits -> open slots from PostgreSQL
+             -> ai_helper.py asks Claude to pick one -> suggestion + Book button in the page
 
-Successful requests from either flow -> PostgreSQL ai_request_log
+Successful requests from any flow -> PostgreSQL ai_request_log
 ```
 
 ### Local setup
@@ -168,7 +154,7 @@ Text submitted to Smart Match or Session Prep is sent to the Anthropic API. User
 
 ### Known AI limitations and possible next steps
 
-- Smart Match currently searches by course code and title, not course descriptions. Although the AI extracts a topic, matching does not currently filter on it.
+- Smart Match sends Claude at most the next 100 open tutor slots, so a slot further out is never suggested.
 - Session Prep accepts pasted text only; there is no PDF upload or syllabus import for these AI features.
 - Prompts ask the AI not to invent information, and the app validates response formats, but these checks cannot guarantee that the AI's interpretation or study suggestions are correct.
 - A future improvement could add topic-aware matching or document text extraction, while still using the database as the source of actual tutor and group listings.

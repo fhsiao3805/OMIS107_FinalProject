@@ -552,28 +552,9 @@ def create_app(data_dir=None, clock=None, secure_cookies=None, database_url=None
             group["creatorName"] = group["creatorName"].split(" ")[0]
         return jsonify(slots=slots, groups=groups)
 
-    @app.post("/api/smart-match")
+    @app.post("/api/smart-match/suggest")
     @student
-    def smart_match():
-        raw_text = body().get("text")
-        if isinstance(raw_text, str) and len(raw_text) > 500:
-            raise HttpError(400, "Please keep your description to 500 characters or fewer.")
-        text = text_field(raw_text, "Description", 500)
-
-        def find_smart_matches(connection):
-            try:
-                parsed_request = ai_helper.parse_student_request(text, raise_on_error=True)
-            except ai_helper.AIRequestError as err:
-                raise HttpError(503, str(err)) from err
-            matches = ai_helper.find_matches(parsed_request, connection)
-            return {"parsedRequest": parsed_request, "matches": matches}
-
-        result = run_limited_ai_request(g.user["id"], find_smart_matches)
-        return jsonify(**result)
-
-    @app.post("/api/session-prep/match")
-    @student
-    def session_prep_match():
+    def smart_match_suggest():
         """Claude suggests the one open tutor slot that fits the student's description, or none.
         Nothing is booked here: the page shows the suggestion with a Book button."""
         raw_text = body().get("text")
