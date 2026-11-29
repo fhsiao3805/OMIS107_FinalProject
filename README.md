@@ -248,7 +248,7 @@ On GitHub, the test job starts its own PostgreSQL database and points `TEST_DATA
 
 ### Results
 
-Run on 2026-11-29 against a separate PostgreSQL test database on Neon (`python -m pytest tests -rxs`): **165 passed, 1 expected failure**, in about 22 minutes. The count is higher than the 120 test functions above because some tests run once per input. Most of the time goes to network round trips to Neon; the GitHub Actions run uses a local database and is much faster.
+Run on 2026-11-29 against a separate PostgreSQL test database on Neon (`python -m pytest tests -rxs`): **165 passed, 1 expected failure**, in about 21 minutes. The count is higher than the 120 test functions above because some tests run once per input. Most of the time goes to network round trips to Neon; the GitHub Actions run uses a local database and is much faster.
 
 The expected failure is `test_login_rejects_non_scu_account_that_reached_the_database`. It is marked as a known gap: login doesn't check the email domain, only signup does. An account without an `@scu.edu` address can only exist if it was added to the database directly, so this matters only if someone does that.
 
