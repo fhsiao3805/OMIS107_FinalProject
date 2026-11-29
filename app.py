@@ -19,6 +19,7 @@ import psycopg
 from flask import Flask, g, jsonify, render_template, request, send_file
 from werkzeug.exceptions import HTTPException, RequestEntityTooLarge
 
+import ai_helper
 import attachments
 import auth
 from auth import HttpError
@@ -454,6 +455,14 @@ def create_app(data_dir=None, clock=None, secure_cookies=None, database_url=None
             group["joined"] = bool(group["joined"])
             group["creatorName"] = group["creatorName"].split(" ")[0]
         return jsonify(slots=slots, groups=groups)
+
+    @app.post("/api/smart-match")
+    @student
+    def smart_match():
+        text = text_field(body().get("text"), "Description", 2000)
+        parsed_request = ai_helper.parse_student_request(text)
+        matches = ai_helper.find_matches(parsed_request, get_db())
+        return jsonify(parsedRequest=parsed_request, matches=matches)
 
     # ---- Tutors ----
 

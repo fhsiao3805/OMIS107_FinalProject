@@ -464,3 +464,40 @@ def test_hostile_input_is_data_and_bad_input_is_400(app):
     assert s.get("/availability?courses=1;DROP").status_code == 400
     assert s.get("/courses/by-ids?ids=abc").status_code == 400
     assert s.get("/no-such-route").json["error"] == "Not found."
+
+
+def test_smart_match_is_student_only_and_returns_understanding(app, monkeypatch):
+    parsed = {
+        "course_hint": "OMIS 105",
+        "topic": "project planning",
+        "days": ["Thursday"],
+        "time_of_day": "evening",
+        "wants": "tutor",
+    }
+    matches = [{"type": "tutor", "name": "Pat Doe", "course": "OMIS 105: Project Management",
+                "day": "Thursday", "time": "6:00 PM–7:00 PM"}]
+    calls = {}
+
+    def parse_request(text):
+        calls["text"] = text
+        return parsed
+
+    def match_request(parsed_request, connection):
+        calls["parsed_request"] = parsed_request
+        calls["connection"] = connection
+        return matches
+
+    monkeypatch.setattr("app.ai_helper.parse_student_request", parse_request)
+    monkeypatch.setattr("app.ai_helper.find_matches", match_request)
+
+    anonymous = app.test_client()
+    assert anonymous.post("/api/smart-match", json={"text": "OMIS help Thursday"}).status_code == 401
+    assert User(app, "tutor").post("/smart-match", {"text": "OMIS help Thursday"}).status_code == 403
+
+    student = User(app, "student")
+    response = student.post("/smart-match", {"text": "OMIS help Thursday"})
+    assert response.status_code == 200
+    assert response.json == {"parsedRequest": parsed, "matches": matches}
+    assert calls["text"] == "OMIS help Thursday"
+    assert calls["parsed_request"] == parsed
+    assert calls["connection"] is not None

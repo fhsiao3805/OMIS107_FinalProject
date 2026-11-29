@@ -2,6 +2,7 @@
 
 import json
 import os
+from contextlib import nullcontext
 from datetime import datetime, timezone
 from zoneinfo import ZoneInfo
 
@@ -111,7 +112,7 @@ Do not include markdown or any text outside the JSON object."""
     return result
 
 
-def find_matches(parsed_request):
+def find_matches(parsed_request, connection=None):
     """Find upcoming, open tutoring slots or study groups matching a parsed request."""
     if not isinstance(parsed_request, dict):
         return []
@@ -192,7 +193,12 @@ def find_matches(parsed_request):
             result["created_by"] = row["creator_name"]
         matches.append((start, result))
 
-    with database.connect(database.database_url()) as connection:
+    db_context = (
+        database.connect(database.database_url())
+        if connection is None
+        else nullcontext(connection)
+    )
+    with db_context as connection:
         if wants in ("tutor", "either"):
             tutor_rows = connection.execute(
                 f"""SELECT s.starts_at, s.ends_at, u.name AS match_name,

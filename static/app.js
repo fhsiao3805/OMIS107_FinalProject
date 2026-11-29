@@ -185,6 +185,7 @@ function renderNav() {
     ...(u
       ? [
         ...(u.role === 'tutor' ? [link('#/tutor', 'Tutor dashboard')] : []),
+        ...(u.role === 'student' ? [link('#/smart-match', 'Smart Match')] : []),
         link('#/schedule', 'My schedule'),
         link('#/profile', 'Profile'),
         ...(u.roles.length > 1
@@ -535,6 +536,64 @@ async function findPage() {
   await Promise.all([loadCourses(true), renderRight()]);
 }
 
+// ---- Smart Match ----
+
+async function smartMatchPage() {
+  const results = h('div', {}, h('p', { className: 'muted' }, 'Your matches will appear here.'));
+  const form = h('form', { onsubmit: submitter(async ({ text }) => {
+    results.replaceChildren(h('p', { className: 'muted' }, 'Finding matches...'));
+    try {
+      const data = await api('/smart-match', { method: 'POST', body: { text } });
+      const parsed = data.parsedRequest;
+      const days = Array.isArray(parsed.days) ? parsed.days : [];
+      const when = [days.join(', '), parsed.time_of_day].filter(Boolean).join(' ') || 'Not specified';
+      const wants = {
+        tutor: 'A tutor',
+        study_group: 'A study group',
+        either: 'A tutor or study group',
+      }[parsed.wants] ?? 'Not specified';
+      const matches = Array.isArray(data.matches) ? data.matches : [];
+
+      results.replaceChildren(
+        h('div', { className: 'smart-understood' },
+          h('h2', {}, 'What the AI understood'),
+          h('p', {}, `Course: ${parsed.course_hint || 'Not specified'}`),
+          h('p', {}, `Topic: ${parsed.topic || 'Not specified'}`),
+          h('p', {}, `When: ${when}`),
+          h('p', {}, `Looking for: ${wants}`)),
+        h('h2', {}, 'Matches'),
+        matches.length
+          ? h('div', { className: 'listing' }, matches.map((match) => h('article', { className: 'session' },
+            h('div', {},
+              h('h3', {}, match.name),
+              h('p', {}, `${match.type === 'study_group' ? 'Study group' : 'Tutor'} · ${match.course}`),
+              h('p', {}, `${match.day} · ${match.time}`),
+              match.created_by && h('p', { className: 'muted' }, `Started by ${match.created_by}`)))))
+          : h('div', { className: 'empty' }, 'No matches found. Try changing your request or availability.'),
+      );
+    } catch (err) {
+      results.replaceChildren(h('p', { className: 'error', role: 'alert' }, err.message));
+    }
+  }) },
+  field('Describe what you need help with', h('textarea', {
+    className: 'smart-match-input',
+    name: 'text',
+    required: true,
+    maxLength: 2000,
+    placeholder: "Describe what you're struggling with and when you're free",
+  })),
+  h('button', { className: 'btn', type: 'submit' }, 'Find Matches'));
+
+  view.replaceChildren(h('div', { className: 'smart-match-page' },
+    h('div', { className: 'intro' },
+      h('h1', {}, 'Smart Match'),
+      h('p', { className: 'muted' }, 'Tell us what you need and when you are available.')),
+    h('section', { className: 'card' }, form),
+    h('section', { className: 'card smart-match-results', 'aria-live': 'polite' },
+      h('h2', {}, 'Results'),
+      results)));
+}
+
 // ---- Accounts ----
 
 function loginPage() {
@@ -795,6 +854,7 @@ async function route() {
     '#/signup': signupPage,
     '#/profile': u ? profilePage : loginPage,
     '#/schedule': u ? schedulePage : loginPage,
+    '#/smart-match': u?.role === 'student' ? smartMatchPage : loginPage,
     '#/tutor': u?.role === 'tutor' ? tutorPage : loginPage,
   };
   renderNav();
