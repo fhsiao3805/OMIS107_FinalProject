@@ -529,38 +529,92 @@ async function findPage() {
 
 // ---- Smart Match ----
 
-/** The student describes what they need; Claude suggests one open tutor slot, which they can book. */
+/** The student describes what they need; the app finds matching open tutor slots and study
+ *  groups. Nothing is booked or joined until the student presses Book or Join and confirms. */
 async function smartMatchPage() {
-  const matchResults = h('div', { className: 'session-prep-results' });
+  const matchResults = h('div', { className: 'smart-match-results' });
+
+  const fitBadge = (item) => item.fitsTime === true && h('span', { className: 'badge' }, 'Fits when you are free');
+
+  function slotCard(s) {
+    const bookButton = h('button', {
+      className: 'btn',
+      type: 'button',
+      onclick: () => bookSlotDialog(s, s.courses, () => bookButton.replaceWith(h('span', { className: 'badge' }, 'Booked'))),
+    }, 'Book');
+    return h('article', { className: 'session' },
+      h('div', {},
+        h('h3', {}, when(s)),
+        h('p', {}, `${s.tutorName} · ${s.courses.map(courseCode).join(', ')}`),
+        h('p', { className: 'muted' }, s.location),
+        s.tutorNote && h('p', {}, `"${s.tutorNote}"`),
+        fitBadge(s)),
+      h('div', { className: 'actions' }, bookButton));
+  }
+
+  function groupCard(g) {
+    const full = g.memberCount >= g.capacity;
+    const joinButton = !g.joined && h('button', {
+      className: 'btn',
+      type: 'button',
+      disabled: full,
+      onclick: async () => {
+        if (await act(() => api(`/groups/${g.id}/join`, { method: 'POST' }), 'You joined the study group.')) {
+          joinButton.replaceWith(h('span', { className: 'badge' }, 'You joined'));
+        }
+      },
+    }, full ? 'Full' : 'Join');
+    return h('article', { className: 'session' },
+      h('div', {},
+        h('h3', {}, g.topic),
+        h('p', {}, `${courseCode(g.course)} · ${when(g)}`),
+        h('p', { className: 'muted' }, `${g.location} · Started by ${g.creatorName}`),
+        h('span', { className: `badge${full ? ' warn' : ''}` }, `${g.memberCount} of ${g.capacity} joined`), ' ',
+        fitBadge(g)),
+      h('div', { className: 'actions' }, g.joined ? h('span', { className: 'badge' }, 'You joined') : joinButton));
+  }
+
+  function section(title, items, render, emptyText) {
+    return h('section', { className: 'card match-section' },
+      h('h2', {}, `${title} (${items.length})`),
+      items.length ? items.map(render) : h('p', { className: 'muted' }, emptyText));
+  }
 
   function renderMatch(data) {
-    const s = data.suggestion;
-    let answer = null;
-    if (data.reason) {
-      const bookButton = s && h('button', {
-        className: 'btn',
-        type: 'button',
-        onclick: () => bookSlotDialog(s, s.courses, () => bookButton.replaceWith(h('span', { className: 'badge' }, 'Booked'))),
-      }, 'Book');
-      answer = h('section', { className: 'card ai-answer' },
-        h('div', { className: 'ai-answer-head' }, aiIcon(), h('h2', {}, s ? 'Suggested session' : 'No session fits yet')),
-        h('p', {}, data.reason),
-        s && h('article', { className: 'session' },
-          h('div', {},
-            h('h3', {}, when(s)),
-            h('p', {}, `${s.tutorName} · ${s.courses.map(courseCode).join(', ')}`),
-            h('p', { className: 'muted' }, s.location),
-            s.tutorNote && h('p', {}, `"${s.tutorNote}"`)),
-          h('div', { className: 'actions' }, bookButton)),
-        s && h('p', { className: 'muted small' }, 'Nothing is booked until you press Book and confirm.'));
+    if (!data.slots) {
+      matchResults.replaceChildren(...[data.aiMessages && aiMessagesPanel(data.aiMessages)].filter(Boolean));
+      return;
     }
-    matchResults.replaceChildren(...[answer, data.aiMessages && aiMessagesPanel(data.aiMessages)].filter(Boolean));
+    const anyTimes = data.times.length > 0;
+    const slotsFit = data.slots.filter((s) => s.fitsTime !== false).length;
+    matchResults.replaceChildren(...[
+      h('section', { className: 'card ai-answer' },
+        h('div', { className: 'ai-answer-head' }, aiIcon(), h('h2', {}, 'What I looked for')),
+        h('p', {}, data.summary),
+        data.searchTerms.length > 0 && h('p', { className: 'muted small' }, `Topics: ${data.searchTerms.join(', ')}`),
+        anyTimes && h('p', { className: 'muted small' }, `Free times: ${data.times.join('; ')}`),
+        anyTimes && data.slots.length > 0 && slotsFit === 0
+          && h('p', { className: 'small' }, 'None of the open tutor times fit when you are free, so other times for the same subject are shown.'),
+        h('p', { className: 'muted small' }, 'Nothing is booked or joined until you press Book or Join and confirm.')),
+      section('Open tutor slots', data.slots, slotCard,
+        'No tutor has open times for this yet. Try a study group, or check back later.'),
+      section('Study groups', data.groups, groupCard,
+        'No study groups for this yet. You can create one from Find help.'),
+      data.aiMessages && aiMessagesPanel(data.aiMessages),
+    ].filter(Boolean));
+  }
+
+  function replyFor(data) {
+    if (data.slots.length === 0 && data.groups.length === 0) {
+      return `${data.summary} I couldn't find an open tutor slot or study group for that yet. Try naming the course or the subject.`;
+    }
+    return `I found ${plural(data.slots.length, 'open tutor slot')} and ${plural(data.groups.length, 'study group')} that match. See below.`;
   }
 
   const matchChat = aiChatBox({
     title: 'Find the right help',
-    subtitle: 'Describe what you are stuck on and when you are free. AI suggests one open tutor slot.',
-    greeting: 'Tell me what you are struggling with and when you are free, I will look through the open tutor slots and suggest the one that fits best.',
+    subtitle: 'Describe what you are stuck on and when you are free. AI finds matching tutor slots and study groups.',
+    greeting: 'Tell me what you are struggling with and when you are free, I will look through the open tutor slots and suggest the one that fits best',
     name: 'text',
     maxLength: 500,
     placeholder: 'What are you struggling with, and when are you free?',
@@ -574,7 +628,7 @@ async function smartMatchPage() {
       const data = await response.json().catch(() => ({}));
       renderMatch(data);
       if (!response.ok) throw new Error(data.error ?? 'Could not find a match. Please try again.');
-      return data.suggestion ? 'I found a session that fits. See my suggestion below.' : 'Nothing fits right now. See below for why.';
+      return replyFor(data);
     },
   });
 

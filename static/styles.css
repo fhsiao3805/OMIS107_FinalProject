@@ -171,7 +171,10 @@ textarea { min-height: 72px; resize: vertical; }
 .ai-debug h3 { font-size: .95rem; margin: 14px 0 4px; }
 .ai-debug h4 { color: var(--muted); font-size: .8rem; margin: 8px 0 2px; }
 .ai-debug pre { background: #fff; border: 1px solid var(--line); border-radius: 6px; margin: 0; max-height: 260px; overflow: auto; padding: 8px; white-space: pre-wrap; overflow-wrap: anywhere; }
-.session-prep-results { display: grid; gap: 12px; }
+.session-prep-results, .smart-match-results { display: grid; gap: 12px; }
+.match-section { display: grid; gap: 10px; }
+.match-section h2 { font-size: 1.05rem; margin: 0; }
+.match-section .session { margin: 0; }
 .guide-copy { display: flex; justify-content: flex-end; }
 .guide-section h2 { margin-bottom: 8px; }
 .guide-section ol, .guide-section ul { margin: 0; padding-left: 22px; }

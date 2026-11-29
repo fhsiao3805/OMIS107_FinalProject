@@ -114,6 +114,13 @@ def add_weeks(moment, weeks):
     return local.replace(tzinfo=CAMPUS_TIME).astimezone(timezone.utc)
 
 
+def time_label(window):
+    """"Thursday 5:00 PM–10:00 PM" for one of the student's free times (minutes after midnight)."""
+    clock = lambda m: datetime(2000, 1, 1, m // 60, m % 60).strftime("%I:%M %p").lstrip("0")
+    day = window["day"] or "Any day"
+    return f"{day} {clock(window['start'])}–{clock(min(window['end'], 23 * 60 + 59))}"
+
+
 def rows(cursor):
     return [dict(row) for row in cursor.fetchall()]
 
@@ -555,64 +562,127 @@ def create_app(data_dir=None, clock=None, secure_cookies=None, database_url=None
     @app.post("/api/smart-match/suggest")
     @student
     def smart_match_suggest():
-        """Claude suggests the one open tutor slot that fits the student's description, or none.
-        Nothing is booked here: the page shows the suggestion with a Book button."""
+        """Matches a plain-language request to open tutor slots and study groups.
+
+        Claude reads the request into search terms and free times. The app finds the courses
+        those terms describe, and returns only their open slots and groups, all from the database.
+        Nothing is booked or joined here: the page shows the matches with Book and Join buttons."""
         raw_text = body().get("text")
         if isinstance(raw_text, str) and len(raw_text) > 500:
             raise HttpError(400, "Please keep your description to 500 characters or fewer.")
         text = text_field(raw_text, "Description", 500)
-        db = get_db()
-        open_slots = rows(db.execute(
-            f"""SELECT s.id, s.starts_at AS "startsAt", s.ends_at AS "endsAt", s.location, s.tutor_note AS "tutorNote",
-                  u.name AS "tutorName", u.bio AS "tutorBio",
-                  json_agg(json_build_object('id', c.id, 'subject', c.subject, 'number', c.number, 'title', c.title)
-                           ORDER BY c.subject, c.number) AS courses
-                FROM tutor_slots s
-                JOIN users u ON u.id = s.tutor_id
-                JOIN tutor_courses tc ON tc.tutor_id = s.tutor_id
-                JOIN courses c ON c.id = tc.course_id AND c.active = 1
-                WHERE {OPEN_SLOT} AND s.tutor_id <> %(me)s
-                GROUP BY s.id, u.id ORDER BY s.starts_at LIMIT 100""",
-            {"now": now_iso(), "me": g.user["id"]},
-        ))
-        if not open_slots:
-            # Nothing to choose from, so Claude isn't asked and the hourly limit isn't used.
-            return jsonify(suggestion=None, reason="There are no open tutor slots right now. Try again later or join a study group.",
-                           aiMessages=None)
-
-        def slot_for_ai(slot):
-            start = datetime.fromisoformat(slot["startsAt"].replace("Z", "+00:00")).astimezone(CAMPUS_TIME)
-            end = datetime.fromisoformat(slot["endsAt"].replace("Z", "+00:00")).astimezone(CAMPUS_TIME)
-            clock = lambda t: t.strftime("%I:%M %p").lstrip("0")
-            return {
-                "id": slot["id"], "tutor": slot["tutorName"],
-                "courses": [f'{c["subject"]} {c["number"]} {c["title"]}' for c in slot["courses"]],
-                "day": start.strftime("%A"), "date": f'{start.strftime("%b")} {start.day}',
-                "time": f"{clock(start)}–{clock(end)}", "location": slot["location"], "tutor_note": slot["tutorNote"],
-            }
-
         show_messages = app.config["SHOW_AI_MESSAGES"]
         failed_exchange = None
 
-        def pick_slot(_connection):
+        def interpret(_connection):
             nonlocal failed_exchange
             try:
-                return ai_helper.pick_tutor_slot(text, [slot_for_ai(slot) for slot in open_slots], now().astimezone(CAMPUS_TIME))
+                return ai_helper.interpret_help_request(text, now().astimezone(CAMPUS_TIME))
             except ai_helper.AIRequestError as err:
                 failed_exchange = err.exchange
                 raise
 
         try:
-            pick = run_limited_ai_request(g.user["id"], pick_slot)
+            need = run_limited_ai_request(g.user["id"], interpret)
         except HttpError as err:
             if show_messages and failed_exchange:
                 log.info("Claude exchange for a failed match: %s", json.dumps(failed_exchange))
                 return jsonify(error=err.message, aiMessages=failed_exchange), err.status
             raise
         if show_messages:
-            log.info("Claude exchange for a match: %s", json.dumps(pick["exchange"]))
-        suggestion = next((slot for slot in open_slots if slot["id"] == pick["slot_id"]), None)
-        return jsonify(suggestion=suggestion, reason=pick["reason"], aiMessages=pick["exchange"] if show_messages else None)
+            log.info("Claude exchange for a match: %s", json.dumps(need["exchange"]))
+
+        courses = match_courses(get_db(), need["course_codes"], need["search_terms"])
+        slots, groups = matching_openings(get_db(), [c["id"] for c in courses], need["times"])
+        return jsonify(
+            summary=need["summary"],
+            searchTerms=need["search_terms"],
+            times=[time_label(t) for t in need["times"]],
+            slots=slots,
+            groups=groups,
+            aiMessages=need["exchange"] if show_messages else None,
+        )
+
+    def match_courses(db, codes, terms):
+        """Courses named by code first, then the best full-text matches for the search terms.
+        Up to five of the most relevant, plus up to three more that have tutors or groups open."""
+        if not codes and not terms:
+            return []
+        # Each term becomes a quoted phrase, ORed together, for websearch_to_tsquery.
+        phrases = [re.sub(r'["\\]', " ", term).strip() for term in terms]
+        query = " or ".join(f'"{p}"' for p in phrases if p)
+        found = rows(db.execute(
+            f"""SELECT c.id, c.subject, c.number, c.title, c.units, c.description, c.source_url AS "sourceUrl",
+                  (c.subject, upper(c.number)) IN (SELECT * FROM unnest(%(subjects)s::text[], %(numbers)s::text[])) AS named,
+                  ts_rank(d.doc, q.query) AS score,
+                  (SELECT COUNT(DISTINCT s.id) FROM tutor_courses tc JOIN tutor_slots s ON s.tutor_id = tc.tutor_id
+                    WHERE tc.course_id = c.id AND s.tutor_id <> %(me)s AND {OPEN_SLOT}) AS "openSlots",
+                  (SELECT COUNT(*) FROM study_groups g WHERE g.course_id = c.id AND g.starts_at > %(now)s
+                    AND {MEMBER_COUNT} < g.capacity) AS "openGroups"
+                FROM courses c
+                CROSS JOIN websearch_to_tsquery('english', %(query)s) AS q(query)
+                CROSS JOIN LATERAL (SELECT
+                  setweight(to_tsvector('english', c.subject || ' ' || c.number || ' ' || c.title), 'A')
+                  || setweight(to_tsvector('english', coalesce(c.description, '')), 'B') AS doc) d
+                WHERE c.active = 1
+                  AND ((c.subject, upper(c.number)) IN (SELECT * FROM unnest(%(subjects)s::text[], %(numbers)s::text[]))
+                       OR d.doc @@ q.query)
+                ORDER BY named DESC, score DESC, c.subject, {NUMBER_VALUE}, c.number
+                LIMIT 15""",
+            {"subjects": [c[0] for c in codes], "numbers": [c[1] for c in codes], "query": query,
+             "me": g.user["id"], "now": now_iso()},
+        ))
+        top, rest = found[:5], found[5:]
+        chosen = top + [c for c in rest if c["openSlots"] or c["openGroups"]][:3]
+        for course in chosen:
+            del course["named"], course["score"]
+        return chosen
+
+    def fits(starts_at, times):
+        """Whether a session starting at `starts_at` falls in one of the student's free times.
+        None when the student gave no times."""
+        if not times:
+            return None
+        start = datetime.fromisoformat(starts_at.replace("Z", "+00:00")).astimezone(CAMPUS_TIME)
+        minute = start.hour * 60 + start.minute
+        return any((t["day"] in (None, start.strftime("%A"))) and t["start"] <= minute < t["end"] for t in times)
+
+    def matching_openings(db, course_ids, times):
+        """Open tutor slots and upcoming study groups for the matched courses, the ones that fit
+        the student's free times first."""
+        if not course_ids:
+            return [], []
+        params = {"ids": course_ids, "now": now_iso(), "me": g.user["id"]}
+        slots = rows(db.execute(
+            f"""SELECT s.id, s.starts_at AS "startsAt", s.ends_at AS "endsAt", s.location, s.tutor_note AS "tutorNote",
+                  u.name AS "tutorName", u.bio AS "tutorBio",
+                  json_agg(json_build_object('id', c.id, 'subject', c.subject, 'number', c.number, 'title', c.title)
+                           ORDER BY c.subject, c.number) AS courses
+                FROM tutor_slots s
+                JOIN users u ON u.id = s.tutor_id
+                JOIN tutor_courses tc ON tc.tutor_id = s.tutor_id AND tc.course_id = ANY(%(ids)s)
+                JOIN courses c ON c.id = tc.course_id AND c.active = 1
+                WHERE {OPEN_SLOT} AND s.tutor_id <> %(me)s
+                GROUP BY s.id, u.id ORDER BY s.starts_at LIMIT 100""",
+            params,
+        ))
+        groups = rows(db.execute(
+            f"""SELECT g.id, g.topic, g.starts_at AS "startsAt", g.ends_at AS "endsAt", g.location, g.capacity,
+                  {MEMBER_COUNT} AS "memberCount", u.name AS "creatorName",
+                  json_build_object('id', c.id, 'subject', c.subject, 'number', c.number, 'title', c.title) AS course,
+                  EXISTS (SELECT 1 FROM study_group_members m WHERE m.group_id = g.id AND m.user_id = %(me)s) AS joined
+                FROM study_groups g JOIN users u ON u.id = g.creator_id JOIN courses c ON c.id = g.course_id
+                WHERE g.course_id = ANY(%(ids)s) AND g.starts_at > %(now)s
+                ORDER BY g.starts_at LIMIT 100""",
+            params,
+        ))
+        for item in slots + groups:
+            item["fitsTime"] = fits(item["startsAt"], times)
+        for group in groups:
+            group["joined"] = bool(group["joined"])
+            group["creatorName"] = group["creatorName"].split(" ")[0]
+        best_first = lambda items: sorted(items, key=lambda i: i["fitsTime"] is False)  # stable: keeps time order
+        return best_first(slots)[:10], best_first(groups)[:6]
 
     # ---- Tutors ----
 

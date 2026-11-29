@@ -470,13 +470,12 @@ def test_hostile_input_is_data_and_bad_input_is_400(app):
 def test_smart_match_and_session_prep_share_hourly_limit(app, monkeypatch):
     calls = 0
 
-    def pick(*_args):
+    def interpret(*_args):
         nonlocal calls
         calls += 1
-        return {"slot_id": None, "reason": "Nothing fits.", "exchange": None}
+        return need()
 
-    monkeypatch.setattr("app.ai_helper.pick_tutor_slot", pick)
-    tutor_with_slot(app, 24)  # with no open slots, Claude isn't asked and nothing is counted
+    monkeypatch.setattr("app.ai_helper.interpret_help_request", interpret)
     student = User(app, "student")
 
     for _ in range(10):
@@ -577,7 +576,12 @@ def test_failed_session_prep_does_not_count_against_hourly_limit(app, monkeypatc
 
 
 EXCHANGE = {"request": {"model": "m", "system": "s", "messages": [{"role": "user", "content": "u"}]},
-            "response": {"text": '{"slot_id": null, "reason": "r"}', "stop_reason": "end_turn"}}
+            "response": {"text": '{"summary": "r"}', "stop_reason": "end_turn"}}
+
+
+def need(summary="You need help.", codes=(), terms=(), times=(), exchange=None):
+    return {"summary": summary, "course_codes": list(codes), "search_terms": list(terms), "times": list(times),
+            "exchange": exchange}
 
 
 def ai_counted(app):
@@ -585,62 +589,86 @@ def ai_counted(app):
         return db.execute("SELECT COUNT(*) FROM ai_request_log").fetchone()[0]
 
 
-def test_smart_match_suggest_suggests_an_open_slot_without_booking(app, monkeypatch):
-    tutor, slot_id = tutor_with_slot(app, 24)
-    tutor.put(f"/tutor/slots/{slot_id}/note", {"tutorNote": "SQL joins"})
-    booked = tutor.post("/tutor/slots", {**span(48), "location": "Library"}).json["ids"][0]
+def test_smart_match_matches_courses_slots_and_groups_without_booking(app, monkeypatch):
+    # NOW is Tuesday 12:00 PM Pacific, so +24h is Wednesday 12:00 PM and +48h Thursday 12:00 PM.
+    tutor, wednesday = tutor_with_slot(app, 24)
+    thursday = tutor.post("/tutor/slots", {**span(48), "location": "Library"}).json["ids"][0]
+    booked = tutor.post("/tutor/slots", {**span(72), "location": "Library"}).json["ids"][0]
     User(app, "student").post(f"/slots/{booked}/book", {"courseId": 1})
+    _, other_course = tutor_with_slot(app, 30, course_ids=(3,))
+    creator = User(app, "student")
+    group = creator.post("/groups", group_body(start=49)).json["id"]  # Thursday 1:00 PM, course 1
     seen = {}
 
-    def pick(text, slots, today):
-        seen.update(text=text, slots=slots, today=today)
-        return {"slot_id": slot_id, "reason": "Pat teaches CSCI 10.", "exchange": EXCHANGE}
+    def interpret(text, today):
+        seen.update(text=text, today=today)
+        return need("You need help with computer science on Thursdays.", terms=["computer science"],
+                    times=[{"day": "Thursday", "start": 12 * 60, "end": 17 * 60}], exchange=EXCHANGE)
 
-    monkeypatch.setattr("app.ai_helper.pick_tutor_slot", pick)
+    monkeypatch.setattr("app.ai_helper.interpret_help_request", interpret)
     assert app.test_client().post("/api/smart-match/suggest", json={"text": "help"}).status_code == 401
     assert tutor.post("/smart-match/suggest", {"text": "help"}).status_code == 403
 
     student = User(app, "student")
     assert student.post("/smart-match/suggest", {"text": "x" * 501}).status_code == 400
-    res = student.post("/smart-match/suggest", {"text": "  recursion on Wednesday  "})
+    res = student.post("/smart-match/suggest", {"text": "  intro programming, Thursday afternoons  "})
     assert res.status_code == 200
-    assert seen["text"] == "recursion on Wednesday"
-    assert [s["id"] for s in seen["slots"]] == [slot_id]  # booked slots aren't offered
-    offered = seen["slots"][0]
-    assert offered["courses"] == ["CSCI 10 Intro to Computer Science"] and offered["tutor_note"] == "SQL joins"
-    assert offered["day"] == "Wednesday" and offered["time"] == "12:00 PM–1:00 PM"  # 20:00 UTC + 24h, Pacific Time
+    assert seen["text"] == "intro programming, Thursday afternoons"
     assert str(seen["today"].tzinfo) == "America/Los_Angeles"
 
     body = res.json
-    assert body["suggestion"]["id"] == slot_id
-    assert body["suggestion"]["courses"] == [{"id": 1, "subject": "CSCI", "number": "10", "title": "Intro to Computer Science"}]
-    assert body["reason"] == "Pat teaches CSCI 10."
+    assert body["summary"] == "You need help with computer science on Thursdays."
+    assert body["times"] == ["Thursday 12:00 PM–5:00 PM"]
+    assert "courses" not in body  # only tutoring and study group sessions are returned
+    # Booked slots and other courses' slots aren't offered; the one that fits comes first.
+    assert [(s["id"], s["fitsTime"]) for s in body["slots"]] == [(thursday, True), (wednesday, False)]
+    assert other_course not in [s["id"] for s in body["slots"]]
+    assert body["slots"][0]["courses"] == [{"id": 1, "subject": "CSCI", "number": "10", "title": "Intro to Computer Science"}]
+    assert [(g["id"], g["fitsTime"], g["joined"]) for g in body["groups"]] == [(group, True, False)]
+    assert body["groups"][0]["course"]["subject"] == "CSCI"
     assert body["aiMessages"] == EXCHANGE
     assert ai_counted(app) == 1
-    assert student.get("/me/schedule").json["bookings"] == []  # nothing is booked automatically
+    schedule = student.get("/me/schedule").json
+    assert schedule["bookings"] == [] and schedule["groups"] == []  # nothing is booked or joined automatically
 
 
-def test_smart_match_suggest_with_no_pick_or_no_slots(app, monkeypatch):
-    calls = []
-    monkeypatch.setattr("app.ai_helper.pick_tutor_slot", lambda *a: calls.append(a) or {"slot_id": None, "reason": "Nothing fits.", "exchange": EXCHANGE})
+def test_smart_match_finds_sessions_by_course_code_or_topic_and_handles_no_match(app, monkeypatch):
+    _, computing = tutor_with_slot(app, 24, course_ids=(1,))
+    _, calculus = tutor_with_slot(app, 26, course_ids=(2,))
+    _, accounting = tutor_with_slot(app, 28, course_ids=(3,))
+    calculus_group = User(app, "student").post("/groups", group_body(start=30, courseId=2)).json["id"]
+    replies = iter([
+        need(codes=[("MATH", "11")], terms=["accounting"]),
+        need(terms=["underwater basket weaving"]),
+        need("I need to know what subject you want help with."),
+    ])
+    monkeypatch.setattr("app.ai_helper.interpret_help_request", lambda *a: next(replies))
     student = User(app, "student")
 
-    res = student.post("/smart-match/suggest", {"text": "SQL"})
-    assert res.json["suggestion"] is None and "no open tutor slots" in res.json["reason"]
-    assert calls == [] and ai_counted(app) == 0  # Claude isn't asked when there's nothing to pick
+    body = student.post("/smart-match/suggest", {"text": "MATH 11 and accounting"}).json
+    assert [s["id"] for s in body["slots"]] == [calculus, accounting]  # not the computer science slot
+    assert computing not in [s["id"] for s in body["slots"]]
+    assert [g["id"] for g in body["groups"]] == [calculus_group]
+    assert body["times"] == []
 
-    tutor_with_slot(app, 24)
-    res = student.post("/smart-match/suggest", {"text": "SQL"})
-    assert res.json["suggestion"] is None and res.json["reason"] == "Nothing fits."
+    body = student.post("/smart-match/suggest", {"text": "weaving"}).json
+    assert body["slots"] == [] and body["groups"] == []
+    body = student.post("/smart-match/suggest", {"text": "what's the weather"}).json
+    assert body["slots"] == [] and body["groups"] == [] and body["summary"] == "I need to know what subject you want help with."
+
+
+def test_smart_match_leaves_fit_unmarked_without_times_and_hides_own_slots(app, monkeypatch):
+    monkeypatch.setattr("app.ai_helper.interpret_help_request", lambda *a: need(terms=["computer science"]))
+    tutor, slot = dual_user(app)  # in the student view
+    assert [(s["id"], s["fitsTime"]) for s in User(app, "student").post("/smart-match/suggest", {"text": "CS"}).json["slots"]] == [(slot, None)]
+    assert tutor.post("/smart-match/suggest", {"text": "CS"}).json["slots"] == []  # a tutor never sees their own slot
 
 
 def test_smart_match_suggest_failure_shows_messages_and_is_not_counted(app, monkeypatch):
-    tutor_with_slot(app, 24)
-
     def fail(*_args):
         raise ai_helper.AIRequestError("The AI's answer couldn't be read. Please try again.", EXCHANGE)
 
-    monkeypatch.setattr("app.ai_helper.pick_tutor_slot", fail)
+    monkeypatch.setattr("app.ai_helper.interpret_help_request", fail)
     res = User(app, "student").post("/smart-match/suggest", {"text": "SQL"})
     assert res.status_code == 503
     assert res.json == {"error": "The AI's answer couldn't be read. Please try again.", "aiMessages": EXCHANGE}
@@ -652,6 +680,5 @@ def test_smart_match_suggest_hides_messages_when_debug_is_off(tmp_path, database
     db = database.connect(database_url)
     db.execute("INSERT INTO courses (id, subject, number, title, department, school, source_url) VALUES (1, 'CSCI', '10', 'Intro', 'MCS', 'CAS', 'https://x/')")
     db.close()
-    tutor_with_slot(quiet, 24)
-    monkeypatch.setattr("app.ai_helper.pick_tutor_slot", lambda *a: {"slot_id": None, "reason": "r", "exchange": EXCHANGE})
+    monkeypatch.setattr("app.ai_helper.interpret_help_request", lambda *a: need(exchange=EXCHANGE))
     assert User(quiet, "student").post("/smart-match/suggest", {"text": "SQL"}).json["aiMessages"] is None
