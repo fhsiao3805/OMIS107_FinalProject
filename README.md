@@ -45,7 +45,7 @@ Signup requires an `@scu.edu` email address.
 **Tutor offers sessions**
 1. Sign up as a tutor and choose the courses taught on the *Tutor dashboard*.
 2. Add a time slot with a location, an optional message and file, and optionally repeat it weekly for up to 12 weeks.
-3. When a student books, the dashboard shows the student's name, email, course, note and file.
+3. When a student books, the dashboard shows the student's name, email, course, note, and file.
 4. Removing an unbooked slot deletes it. Removing a booked slot keeps it on the student's schedule, marked cancelled.
 
 **Student runs a study group**
@@ -291,8 +291,6 @@ A review of the code and the deployed configuration found the following.
 - All writes take turns on one database lock. That's simple and safe at a single campus's scale, but would slow down under much heavier traffic.
 
 ## Team contributions
-
-Based on the project's git history.
 
 **Fiona Hsiao**
 - Built the original application: the Flask app and API, login and sessions, the PostgreSQL schema, the web pages, and the SCU bulletin crawler and parser.
