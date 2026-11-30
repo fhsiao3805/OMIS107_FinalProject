@@ -6,17 +6,24 @@
   <title>SCU Study Hub</title>
   <meta name="description" content="Find tutoring and study groups for Santa Clara University courses.">
   <link rel="icon" href="/static/favicon.svg" type="image/svg+xml">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=DM+Sans:wght@400;500;600;700&family=Space+Grotesk:wght@400;500;600;700&display=swap" rel="stylesheet">
   <link rel="stylesheet" href="/static/styles.css">
 </head>
 <body>
   <header class="topbar">
-    <a class="brand" href="/home">SCU Study Hub</a>
+    <a class="brand" href="/home">
+      <span class="brand-mark" aria-hidden="true">SC</span>
+      <span>SCU Study Hub</span>
+    </a>
     <nav id="nav" aria-label="Main"></nav>
   </header>
   <main id="view" tabindex="-1"></main>
   <footer class="footer">
-    A student-built project, not an official Santa Clara University service.
-    Course information comes from the public SCU Undergraduate Bulletin.
+    <span>A student-built project, not an official Santa Clara University service.</span>
+    <span class="footer-source">Course information comes from the public SCU Undergraduate Bulletin.</span>
+    <span class="footer-signoff">Go Broncos.</span>
   </footer>
   <div id="toast" role="status" aria-live="polite"></div>
   <script type="module" src="/static/app.js"></script>
