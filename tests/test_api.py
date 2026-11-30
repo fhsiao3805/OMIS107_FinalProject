@@ -77,6 +77,8 @@ def test_index_and_static_files_are_served(app):
     assert home.status_code == 200
     assert b"/static/app.js" in home.data
     assert "default-src 'self'" in page.headers["Content-Security-Policy"]
+    assert "style-src 'self' https://fonts.googleapis.com" in page.headers["Content-Security-Policy"]
+    assert "font-src 'self' https://fonts.gstatic.com" in page.headers["Content-Security-Policy"]
     assert client.get("/static/app.js").status_code == 200
 
 

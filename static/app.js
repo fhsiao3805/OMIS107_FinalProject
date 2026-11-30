@@ -351,6 +351,16 @@ async function findPage() {
 
   let tab = 'tutoring';
 
+  function focusFinder(destination) {
+    tab = destination;
+    if (state.selected.size) renderRight();
+    document.getElementById('find-help')?.scrollIntoView({
+      behavior: window.matchMedia('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth',
+      block: 'start',
+    });
+    search.focus({ preventScroll: true });
+  }
+
   async function renderRight() {
     const courses = [...state.selected.values()];
     if (courses.length === 0) {
@@ -508,9 +518,31 @@ async function findPage() {
   onlyOpen.addEventListener('change', () => loadCourses(true));
 
   view.replaceChildren(
-    h('div', { className: 'intro' },
-      h('h1', {}, 'Find help for your classes'),
-      h('p', { className: 'muted' }, 'Choose your courses, then book a tutor or join a study group.')),
+    h('section', { className: 'home-hero', ariaLabel: 'Welcome to SCU Study Hub' },
+      h('div', { className: 'hero-copy' },
+        h('p', { className: 'eyebrow' }, 'SANTA CLARA UNIVERSITY'),
+        h('h1', {}, 'Find your people.', h('span', {}, 'Find your flow.')),
+        h('p', { className: 'hero-lede' }, 'Study groups, tutors, and a little less figuring it out alone. Find the right help for your next class.'),
+        h('div', { className: 'hero-actions' },
+          h('button', { className: 'btn', type: 'button', onclick: () => focusFinder('groups') }, 'Find a study group'),
+          h('button', { className: 'btn secondary', type: 'button', onclick: () => focusFinder('tutoring') }, 'Find a tutor')),
+        h('p', { className: 'hero-note' }, 'Made for SCU study days.')),
+      h('div', { className: 'hero-art', ariaHidden: 'true' },
+        h('div', { className: 'hero-orbit' }),
+        h('div', { className: 'hero-stamp' },
+          h('span', { className: 'hero-stamp-mark' }, 'SC'),
+          h('span', {}, 'STUDY', h('br'), 'TOGETHER')),
+        h('div', { className: 'hero-float hero-float-top' },
+          h('span', { className: 'hero-course' }, 'MATH 11'),
+          h('span', {}, 'Study crew')),
+        h('div', { className: 'hero-float hero-float-bottom' },
+          h('span', { className: 'hero-course' }, 'CSCI 10'),
+          h('span', {}, 'Tutor help')))),
+    h('section', { className: 'finder-section', id: 'find-help', ariaLabel: 'Find tutors and study groups' },
+      h('div', { className: 'intro finder-intro' },
+        h('p', { className: 'eyebrow' }, 'YOUR NEXT STEP'),
+        h('h2', {}, 'What are you working on?'),
+        h('p', { className: 'muted' }, 'Pick a course to find open tutoring times and study groups.')),
     ...(status.courses === 0 || status.crawling ? [h('p', { className: 'notice' },
       status.courses === 0
         ? 'The course list is being read from the SCU Bulletin. This takes about 25 minutes the first time.'
@@ -522,7 +554,7 @@ async function findPage() {
         field('Filter by major', major),
         h('label', { className: 'check' }, onlyOpen, 'Only courses with open sessions'),
         count),
-      h('section', { ariaLabel: 'Tutoring and study groups' }, right)),
+      h('section', { ariaLabel: 'Tutoring and study groups' }, right))),
   );
   await Promise.all([loadCourses(true), renderRight()]);
 }
